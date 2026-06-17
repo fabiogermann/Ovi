@@ -1,0 +1,635 @@
+{
+  "board": {
+    "name": "ovi-mlx-port",
+    "description": "Native Apple MLX port of character-ai/Ovi. SCOPE: this board contains ONLY off-Apple agent work (author MLX code, generate PyTorch golden-reference oracle dumps, build converters/parity tooling, PM/review). Anything that must EXECUTE on Apple/Metal (running MLX modules, confirming parity gates on-device, end-to-end runs) is done by the user on an M1 Pro / 64GB via opencode against the cloned+modified repo, and is intentionally NOT represented here.",
+    "columns": [
+      "Backlog",
+      "In Progress",
+      "Blocked",
+      "Review",
+      "Done"
+    ],
+    "model_policy": {
+      "claude-4.8": "Hard reasoning, architecture, project management, high-risk adjudication (RoPE equivalence, fusion invariants, e2e reference). Used on critical-path risk cards.",
+      "claude-4.7": "Lighter reasoning, reviews, tolerance ratification, deliverable/template authoring.",
+      "deepseek-v4-pro": "All implementation/coding: MLX modules, converters, oracle scripts, parity tooling, schedulers, engine."
+    },
+    "model_override_resolution": {
+      "note": "Cards are dispatched via per-card model_override (provider inherits 'openrouter' from the Hermes config). The role name in each card's 'model' field maps to the concrete model string below. This is the source of truth re-ingest must apply to tasks.model_override.",
+      "provider": "openrouter",
+      "map": {
+        "claude-4.8": "anthropic/claude-opus-4.8",
+        "claude-4.7": "anthropic/claude-sonnet-4.7",
+        "deepseek-v4-pro": "deepseek-v4-pro"
+      }
+    },
+    "reference_docs": {
+      "implementation_brief": "/workspace/Ovi/mlx_port_docs/Ovi_MLX_port_plan.md",
+      "source_repo": "/workspace/Ovi",
+      "portability_report": "/workspace/Ovi/mlx_port_docs/Ovi_portability_report.md"
+    },
+    "label_taxonomy": {
+      "phase": [
+        "phase:0",
+        "phase:1",
+        "phase:2",
+        "phase:3",
+        "phase:4",
+        "phase:5",
+        "phase:6"
+      ],
+      "risk": [
+        "risk:high"
+      ],
+      "model": [
+        "model:claude-4.8",
+        "model:claude-4.7",
+        "model:deepseek-v4-pro"
+      ],
+      "kind": [
+        "kind:author",
+        "kind:oracle",
+        "kind:review",
+        "kind:pm",
+        "kind:infra"
+      ],
+      "runs_on": [
+        "runs:non-apple"
+      ]
+    },
+    "global_constraints": [
+      "Every card runs on Linux/CUDA or any non-Apple machine. No card requires Metal/MLX execution.",
+      "'Validate X vs oracle' cards mean: author the validator + generate the PyTorch golden reference .npz. Running the MLX side and confirming pass/fail is the user's Mac/opencode workflow, off-board.",
+      "Use the 720x720_5s model for all reference generation (smallest weights, shortest latents).",
+      "Keep bf16 for fidelity work; quantization is a separate optional experiment (p6-3).",
+      "Drop entirely: flash_attn, torch.cuda.*, NCCL/distributed_comms, optimum.quanto fp8/int8, BigVGAN custom CUDA kernel, t2i2v/FLUX path."
+    ]
+  },
+  "tolerances_proposed": {
+    "fp32_component_max_abs_err": 0.0001,
+    "bf16_component_max_abs_err": 0.01,
+    "bf16_block_cosine_similarity_min": 0.999,
+    "e2e_decoded_video_psnr_db_min": 30,
+    "audio_waveform_correlation_min": 0.99,
+    "note": "Proposed defaults; ratified in card p0-5."
+  },
+  "cards": [
+    {
+      "id": "p0-1",
+      "title": "Scaffold mlx_ovi/ package + tools/ on Linux/CUDA dev box",
+      "phase": 0,
+      "model": "claude-4.8",
+      "kind": "infra",
+      "risk": "normal",
+      "deps": [],
+      "labels": [
+        "phase:0",
+        "model:claude-4.8",
+        "kind:infra",
+        "runs:non-apple"
+      ],
+      "deliverable": "Repo skeleton (mlx_ovi/: dit.py, fusion.py, rope.py, video_vae.py, audio_vae.py, bigvgan.py, t5.py, scheduler.py, engine.py, attention.py stubs; tools/), plus a HANDOFF.md documenting which artifacts ship to the Mac.",
+      "instructions": "Create the package/module skeleton and tools/ directory described in the implementation brief sections 11. Add a HANDOFF.md listing the exact files the Mac needs (converted weights, oracle .npz dumps, cached embeddings, runbook). Do not implement module bodies yet.",
+      "model_override": "anthropic/claude-opus-4.8"
+    },
+    {
+      "id": "p0-2",
+      "title": "Download 720x720_5s weights; inventory PT tensor names/shapes incl. fusion-injection keys",
+      "phase": 0,
+      "model": "deepseek-v4-pro",
+      "kind": "oracle",
+      "risk": "normal",
+      "deps": [
+        "p0-1"
+      ],
+      "labels": [
+        "phase:0",
+        "model:deepseek-v4-pro",
+        "kind:oracle",
+        "runs:non-apple"
+      ],
+      "deliverable": "weights_manifest.json enumerating every key with shape, dtype, owning tower (video/audio), and whether it is a fusion-injected projection (k_fusion/v_fusion/pre_attn_norm_fusion/norm_k_fusion).",
+      "instructions": "Run download_weights.py --models 720x720_5s. Load ckpts/Ovi/model.safetensors (+ Wan VAE, MMAudio, T5 if needed) on CPU. Emit weights_manifest.json. Flag the injected fusion keys (these are divided by 10 at init in PyTorch; document this).",
+      "model_override": "deepseek-v4-pro"
+    },
+    {
+      "id": "p0-3",
+      "title": "Write tools/pt_oracle.py - dump PT intermediates to .npz (runs on CUDA)",
+      "phase": 0,
+      "model": "deepseek-v4-pro",
+      "kind": "oracle",
+      "risk": "normal",
+      "deps": [
+        "p0-2"
+      ],
+      "labels": [
+        "phase:0",
+        "model:deepseek-v4-pro",
+        "kind:oracle",
+        "runs:non-apple"
+      ],
+      "deliverable": "tools/pt_oracle.py + a generated reference .npz set for one seeded input: RoPE freq tables, rope_apply outputs, per-block hidden states, final video/audio latents, and a video-VAE decode reference frame.",
+      "instructions": "Instrument the PyTorch model (CPU or CUDA) to dump intermediates for a fixed seed and minimal 720x720_5s shape. Cover the tensors needed by every downstream parity card. Save as compressed .npz keyed by a stable naming scheme.",
+      "model_override": "deepseek-v4-pro"
+    },
+    {
+      "id": "p0-4",
+      "title": "Write tools/parity.py - numpy diff + tolerance gates",
+      "phase": 0,
+      "model": "deepseek-v4-pro",
+      "kind": "infra",
+      "risk": "normal",
+      "deps": [
+        "p0-1"
+      ],
+      "labels": [
+        "phase:0",
+        "model:deepseek-v4-pro",
+        "kind:infra",
+        "runs:non-apple"
+      ],
+      "deliverable": "Pure-numpy comparator computing max-abs-err, cosine similarity, PSNR, and waveform correlation between two .npz sets; unit-tested on synthetic arrays.",
+      "instructions": "No MLX dependency. Loads two .npz dumps (PT oracle vs MLX-produced) and reports per-tensor metrics against configurable thresholds. The MLX-produced dumps are generated by the user on the Mac; this tool just compares files.",
+      "model_override": "deepseek-v4-pro"
+    },
+    {
+      "id": "p0-5",
+      "title": "Ratify numerical tolerances",
+      "phase": 0,
+      "model": "claude-4.7",
+      "kind": "pm",
+      "risk": "normal",
+      "deps": [
+        "p0-4"
+      ],
+      "labels": [
+        "phase:0",
+        "model:claude-4.7",
+        "kind:pm",
+        "runs:non-apple"
+      ],
+      "deliverable": "TOLERANCES.md with signed-off thresholds (fp32 <=1e-4, bf16 cos>=0.999, e2e PSNR>=30dB, audio corr>=0.99) and rationale.",
+      "instructions": "Review the proposed tolerances against the model's bf16 accumulation behavior and the Wan-VAE-MLX 35-38dB precedent. Adjust if justified, then lock.",
+      "model_override": "anthropic/claude-sonnet-4.7"
+    },
+    {
+      "id": "p0-6",
+      "title": "Author tools/convert_ovi_to_mlx.py - PT load, conv-layout permute, name remap, serialize",
+      "phase": 0,
+      "model": "deepseek-v4-pro",
+      "kind": "author",
+      "risk": "normal",
+      "deps": [
+        "p0-2"
+      ],
+      "labels": [
+        "phase:0",
+        "model:deepseek-v4-pro",
+        "kind:author",
+        "runs:non-apple"
+      ],
+      "deliverable": "Converter producing MLX-loadable safetensors per subsystem; PT-side round-trip test passes; no missing/leftover keys (strict).",
+      "instructions": "Permute Conv3d (O,I,D,H,W)->(O,D,H,W,I) and Conv1d (O,I,K)->(O,K,I). Remap PT module paths to the MLX tree. Handle the merged fusion checkpoint (both towers + injected fusion projections). The final mx.save step may be deferred to the Mac or done via numpy->safetensors; document which. Assert strict key coverage.",
+      "model_override": "deepseek-v4-pro"
+    },
+    {
+      "id": "p0-7",
+      "title": "Review converter for silent layout/transpose bugs",
+      "phase": 0,
+      "model": "claude-4.8",
+      "kind": "review",
+      "risk": "normal",
+      "deps": [
+        "p0-6"
+      ],
+      "labels": [
+        "phase:0",
+        "model:claude-4.8",
+        "kind:review",
+        "runs:non-apple"
+      ],
+      "deliverable": "Review notes + added assertions covering conv permute correctness, fusion divide-by-10 handling, and strict no-missing/no-extra key checks.",
+      "instructions": "Conv layout permutes are a classic silent-bug source. Verify each permute against a hand-checked tensor, confirm fusion-injected keys are mapped and scaled correctly, and ensure the converter fails loudly on key mismatch.",
+      "model_override": "anthropic/claude-opus-4.8"
+    },
+    {
+      "id": "p1-1",
+      "title": "Author real-valued 3D-split RoPE (rope.py)",
+      "phase": 1,
+      "model": "deepseek-v4-pro",
+      "kind": "author",
+      "risk": "normal",
+      "deps": [
+        "p0-3"
+      ],
+      "labels": [
+        "phase:1",
+        "model:deepseek-v4-pro",
+        "kind:author",
+        "runs:non-apple"
+      ],
+      "deliverable": "rope.py implementing the 3D-split (video) and scaled-1D (audio, factor 0.19676) RoPE in fp32 real arithmetic, plus a CPU numpy cross-check vs the PT RoPE math.",
+      "instructions": "Re-derive in real sin/cos form (NO float64/complex). Reproduce the exact dim split (d=128: bands d-4*(d//6), 2*(d//6), 2*(d//6)) and assert the split sums correctly at runtime. Provide a numpy reference the Mac can diff against.",
+      "model_override": "deepseek-v4-pro"
+    },
+    {
+      "id": "p1-2",
+      "title": "Derive & document RoPE-equivalence proof + numpy golden vectors",
+      "phase": 1,
+      "model": "claude-4.8",
+      "kind": "review",
+      "risk": "high",
+      "deps": [
+        "p1-1"
+      ],
+      "labels": [
+        "phase:1",
+        "model:claude-4.8",
+        "kind:review",
+        "risk:high",
+        "runs:non-apple"
+      ],
+      "deliverable": "Written derivation that the fp32 real RoPE is mathematically equivalent to PT's complex form; numpy golden vectors for the Mac to diff (Gate 1a target: fp32 <=1e-4).",
+      "instructions": "HIGH RISK. Small RoPE phase errors compound over 30 layers x 50 steps. Prove equivalence symbolically, then generate golden frequency tables and rope_apply outputs. The Mac confirms the gate; this card produces the proof + reference.",
+      "model_override": "anthropic/claude-opus-4.8"
+    },
+    {
+      "id": "p1-3a",
+      "title": "Author patch/text/time embeddings (dit.py)",
+      "phase": 1,
+      "model": "deepseek-v4-pro",
+      "kind": "author",
+      "risk": "normal",
+      "deps": [
+        "p0-6"
+      ],
+      "labels": [
+        "phase:1",
+        "model:deepseek-v4-pro",
+        "kind:author",
+        "runs:non-apple"
+      ],
+      "deliverable": "Embedding modules: video Conv3d patch embed, audio Conv1d+ConvMLP embed, text embed (Linear-GELU-Linear), time embed (sinusoidal-Linear-SiLU-Linear + 6x projection), incl. first_frame_is_clean timestep zeroing.",
+      "instructions": "Reproduce prepare_transformer_block_kwargs embedding logic from model.py. Pay attention to the first_frame_is_clean i2v timestep handling.",
+      "model_override": "deepseek-v4-pro"
+    },
+    {
+      "id": "p1-3b",
+      "title": "Author WanAttentionBlock (SDPA, RMS/LayerNorm, modulation, FFN)",
+      "phase": 1,
+      "model": "deepseek-v4-pro",
+      "kind": "author",
+      "risk": "normal",
+      "deps": [
+        "p1-1"
+      ],
+      "labels": [
+        "phase:1",
+        "model:deepseek-v4-pro",
+        "kind:author",
+        "runs:non-apple"
+      ],
+      "deliverable": "Block module: WanLayerNorm (bf16), WanRMSNorm (q/k), ModulationAdd 6-way, self-attn via mx.fast.scaled_dot_product_attention with RoPE, GELU-tanh FFN.",
+      "instructions": "Replace flash_attention with SDPA. Match the forced-bf16 norm behavior and the residual gating by modulation chunks e[2]/e[5].",
+      "model_override": "deepseek-v4-pro"
+    },
+    {
+      "id": "p1-3c",
+      "title": "Author head + unpatchify (einsum reproduction)",
+      "phase": 1,
+      "model": "deepseek-v4-pro",
+      "kind": "author",
+      "risk": "normal",
+      "deps": [
+        "p1-3a"
+      ],
+      "labels": [
+        "phase:1",
+        "model:deepseek-v4-pro",
+        "kind:author",
+        "runs:non-apple"
+      ],
+      "deliverable": "Head (WanLayerNorm + 2-way modulation + Linear) and unpatchify reproducing einsum 'fhwpqrc->cfphqwr' exactly.",
+      "instructions": "Port the unpatchify einsum and reshape precisely; verify output channel/frame/H/W ordering against PT.",
+      "model_override": "deepseek-v4-pro"
+    },
+    {
+      "id": "p1-4",
+      "title": "Generate PT oracle dumps for single block + 30-layer tower (self-attn only)",
+      "phase": 1,
+      "model": "deepseek-v4-pro",
+      "kind": "oracle",
+      "risk": "normal",
+      "deps": [
+        "p1-3b",
+        "p0-3"
+      ],
+      "labels": [
+        "phase:1",
+        "model:deepseek-v4-pro",
+        "kind:oracle",
+        "runs:non-apple"
+      ],
+      "deliverable": "Reference .npz for one block output and full 30-layer video tower latent (cross-attn stubbed), so the Mac run has Gate 1b/1c targets.",
+      "instructions": "Extend pt_oracle.py to dump block-level and full-tower self-attn-only intermediates. These feed the Mac-side Gate 1b (cos>=0.999) and Gate 1c (latent match).",
+      "model_override": "deepseek-v4-pro"
+    },
+    {
+      "id": "p2-1",
+      "title": "Precompute umT5-xxl embeddings (PT-CPU/CUDA), cache to disk; document MLX feed format",
+      "phase": 2,
+      "model": "deepseek-v4-pro",
+      "kind": "oracle",
+      "risk": "normal",
+      "deps": [
+        "p1-3a"
+      ],
+      "labels": [
+        "phase:2",
+        "model:deepseek-v4-pro",
+        "kind:oracle",
+        "runs:non-apple"
+      ],
+      "deliverable": "Cached umT5 embedding tensors for test prompts + a loader spec for the MLX text_embedding path + PT oracle for text_embedding output.",
+      "instructions": "umT5-xxl is a frozen relative-position-bias T5 encoder. Run it in PyTorch (no need to port for validation), cache embeddings, document the exact shape/dtype/padding (text_len=512) the MLX DiT expects.",
+      "model_override": "deepseek-v4-pro"
+    },
+    {
+      "id": "p3-1",
+      "title": "Author audio tower (Conv1d patch embed, 1D scaled RoPE)",
+      "phase": 3,
+      "model": "deepseek-v4-pro",
+      "kind": "author",
+      "risk": "normal",
+      "deps": [
+        "p1-3b"
+      ],
+      "labels": [
+        "phase:3",
+        "model:deepseek-v4-pro",
+        "kind:author",
+        "runs:non-apple"
+      ],
+      "deliverable": "Audio WanModel tower module (in_dim=20, patch_size=(1,), 1D scaled RoPE factor 0.19676).",
+      "instructions": "Reuse the block from p1-3b. Audio patch embed is ChannelLastConv1d + SiLU + ConvMLP. RoPE is scaled-1D.",
+      "model_override": "deepseek-v4-pro"
+    },
+    {
+      "id": "p3-2a",
+      "title": "Author injected k_fusion/v_fusion/norm projections (+ divide-by-10 init handling)",
+      "phase": 3,
+      "model": "deepseek-v4-pro",
+      "kind": "author",
+      "risk": "normal",
+      "deps": [
+        "p3-1",
+        "p0-6"
+      ],
+      "labels": [
+        "phase:3",
+        "model:deepseek-v4-pro",
+        "kind:author",
+        "runs:non-apple"
+      ],
+      "deliverable": "Fusion projection modules (k_fusion, v_fusion, pre_attn_norm_fusion, norm_k_fusion) wired into every cross-attn block in both towers, with weights loaded from the converted checkpoint (already /10).",
+      "instructions": "These projections live in Ovi's fusion checkpoint, not base Wan. Confirm the converter (p0-6) mapped them and that the /10 scaling is already baked into the stored weights vs applied at load.",
+      "model_override": "deepseek-v4-pro"
+    },
+    {
+      "id": "p3-2b",
+      "title": "Author single_fusion_block_forward (og_audio capture, fusion-k RoPE, attn-sum ordering)",
+      "phase": 3,
+      "model": "deepseek-v4-pro",
+      "kind": "author",
+      "risk": "high",
+      "deps": [
+        "p3-2a",
+        "p2-1"
+      ],
+      "labels": [
+        "phase:3",
+        "model:deepseek-v4-pro",
+        "kind:author",
+        "risk:high",
+        "runs:non-apple"
+      ],
+      "deliverable": "Faithful MLX port of fusion.py single_fusion_block_forward + single_fusion_cross_attention(_ffn)_forward: audio self-attn, video self-attn, audio cross-attends into video, video cross-attends into og_audio (pre-cross-attn capture), text+fusion attention outputs summed before o.",
+      "instructions": "HIGH RISK / critical path. Reproduce the exact ordering: capture og_audio BEFORE audio cross-attn; apply RoPE to q and fusion-k; sum text-context attention and other-modality fusion attention before output projection. Any ordering/normalization mismatch silently desyncs audio/video.",
+      "model_override": "deepseek-v4-pro"
+    },
+    {
+      "id": "p3-3",
+      "title": "Generate PT oracle for fusion cross-attn block + full twin-tower forward (+ invariants checklist)",
+      "phase": 3,
+      "model": "claude-4.8",
+      "kind": "oracle",
+      "risk": "high",
+      "deps": [
+        "p3-2b"
+      ],
+      "labels": [
+        "phase:3",
+        "model:claude-4.8",
+        "kind:oracle",
+        "risk:high",
+        "runs:non-apple"
+      ],
+      "deliverable": "Reference .npz for the fusion cross-attn block and the full twin-tower forward (both video and audio latents, cached text, random latents, few steps) + a written checklist of the exact ordering/normalization invariants the Mac diff must confirm (Gates 3a/3b).",
+      "instructions": "HIGHEST RISK. Produce golden dumps and an explicit invariants checklist (og_audio timing, fusion-k RoPE, attn-sum order, /10 weights). The Mac confirms parity; this card guarantees the reference + the checklist are correct.",
+      "model_override": "anthropic/claude-opus-4.8"
+    },
+    {
+      "id": "p4-1",
+      "title": "Author TOD VAE decode + BigVGAN v2 (Conv1d + Snake) in MLX",
+      "phase": 4,
+      "model": "deepseek-v4-pro",
+      "kind": "author",
+      "risk": "normal",
+      "deps": [
+        "p3-1"
+      ],
+      "labels": [
+        "phase:4",
+        "model:deepseek-v4-pro",
+        "kind:author",
+        "runs:non-apple"
+      ],
+      "deliverable": "MLX audio decode path: audio latent -> TOD VAE decode -> BigVGAN v2 vocoder -> 16kHz waveform. Snake/SnakeBeta activation implemented elementwise (non-fused, torch-path semantics).",
+      "instructions": "use_cuda_kernel=False path only (no custom CUDA). BigVGAN is Conv1d stack + Snake activations + up/downsample filters. STFT not on the decode critical path (confirm by tracing wrapped_decode: latent->waveform).",
+      "model_override": "deepseek-v4-pro"
+    },
+    {
+      "id": "p4-2",
+      "title": "Generate PT oracle: audio latent -> waveform reference",
+      "phase": 4,
+      "model": "deepseek-v4-pro",
+      "kind": "oracle",
+      "risk": "normal",
+      "deps": [
+        "p4-1"
+      ],
+      "labels": [
+        "phase:4",
+        "model:deepseek-v4-pro",
+        "kind:oracle",
+        "runs:non-apple"
+      ],
+      "deliverable": "Reference waveform + intermediate latent .npz for the Mac to diff (Gate 4: correlation >=0.99).",
+      "instructions": "Dump the PT audio decode at latent and waveform stages. Validate the audio latent first (cheaper) before the full vocoder waveform.",
+      "model_override": "deepseek-v4-pro"
+    },
+    {
+      "id": "p5-1",
+      "title": "Author UniPC + FlowMatch Euler, CFG (pos/neg), SLG layer-skip, timestep shift",
+      "phase": 5,
+      "model": "deepseek-v4-pro",
+      "kind": "author",
+      "risk": "normal",
+      "deps": [
+        "p3-2b"
+      ],
+      "labels": [
+        "phase:5",
+        "model:deepseek-v4-pro",
+        "kind:author",
+        "runs:non-apple"
+      ],
+      "deliverable": "scheduler.py with UniPC (default) and FlowMatch Euler, classifier-free guidance (positive+negative), SLG layer skip (skip block i==slg_layer), and timestep shift.",
+      "instructions": "Port fm_solvers_unipc.py / fm_solvers.py. CFG = two forward passes per step. SLG skips a configured block on the negative pass. Reproduce shift and sigma scheduling exactly.",
+      "model_override": "deepseek-v4-pro"
+    },
+    {
+      "id": "p5-2",
+      "title": "Review scheduler numerics (sigma schedule, shift, SLG index)",
+      "phase": 5,
+      "model": "claude-4.7",
+      "kind": "review",
+      "risk": "normal",
+      "deps": [
+        "p5-1"
+      ],
+      "labels": [
+        "phase:5",
+        "model:claude-4.7",
+        "kind:review",
+        "runs:non-apple"
+      ],
+      "deliverable": "Review notes + numpy golden sigma/timestep sequences vs PT (the off-Apple half of scheduler validation).",
+      "instructions": "Scheduler math is subtle. Generate PT sigma/timestep sequences for the validation config and diff against the MLX scheduler's numpy-computable outputs.",
+      "model_override": "anthropic/claude-sonnet-4.7"
+    },
+    {
+      "id": "p5-3",
+      "title": "Author end-to-end engine.py (t2v + i2v) + generate PT e2e reference dump",
+      "phase": 5,
+      "model": "deepseek-v4-pro",
+      "kind": "author",
+      "risk": "high",
+      "deps": [
+        "p5-1",
+        "p4-1"
+      ],
+      "labels": [
+        "phase:5",
+        "model:deepseek-v4-pro",
+        "kind:author",
+        "risk:high",
+        "runs:non-apple"
+      ],
+      "deliverable": "Runnable MLX engine (t2v + i2v, first-frame injection, first_frame_is_clean) intended for Mac execution, PLUS a PyTorch end-to-end reference dump (latent trajectory + decoded frames + waveform) for the fixed 720x720_5s seed so the Mac can run Gate Tier-3 (PSNR>=30dB + audio sync).",
+      "instructions": "Author the engine off-Apple; it executes on the Mac. The off-Apple deliverable that lives here is the engine code + the PyTorch e2e golden reference for the same seed the Mac will use.",
+      "model_override": "deepseek-v4-pro"
+    },
+    {
+      "id": "p6-1",
+      "title": "Write VALIDATION.md template (gate table + where Mac numbers get filled in)",
+      "phase": 6,
+      "model": "claude-4.7",
+      "kind": "pm",
+      "risk": "normal",
+      "deps": [
+        "p5-3"
+      ],
+      "labels": [
+        "phase:6",
+        "model:claude-4.7",
+        "kind:pm",
+        "runs:non-apple"
+      ],
+      "deliverable": "VALIDATION.md template: every gate (1a/1b/1c/2/3a/3b/4/Tier-3), its tolerance, and blank fields the user fills with M1 Pro results + per-clip wall-clock.",
+      "instructions": "Produce the template the user completes on the Mac after running each gate via opencode.",
+      "model_override": "anthropic/claude-sonnet-4.7"
+    },
+    {
+      "id": "p6-2",
+      "title": "Write MAC_RUNBOOK.md - exact opencode steps to run MLX + each parity gate on M1 Pro",
+      "phase": 6,
+      "model": "claude-4.8",
+      "kind": "pm",
+      "risk": "normal",
+      "deps": [
+        "p5-3",
+        "p4-2",
+        "p3-3"
+      ],
+      "labels": [
+        "phase:6",
+        "model:claude-4.8",
+        "kind:pm",
+        "runs:non-apple"
+      ],
+      "deliverable": "MAC_RUNBOOK.md: step-by-step instructions to install mlx, load converted weights, run each MLX module, produce MLX .npz dumps, and run tools/parity.py against the shipped oracle dumps - per gate, in dependency order. Includes memory-staging and 720x720_5s config notes.",
+      "instructions": "This is the single place Mac-side instructions live, authored FOR the user (not an agent-executed task). Cover env setup, file handoff list, gate-by-gate run commands, and expected tolerances. Note bf16-only, no quantization during fidelity validation, warm Metal JIT once.",
+      "model_override": "anthropic/claude-opus-4.8"
+    },
+    {
+      "id": "p6-3",
+      "title": "(Optional) Author 8-bit DiT quantization path + isolated error-measurement script",
+      "phase": 6,
+      "model": "deepseek-v4-pro",
+      "kind": "author",
+      "risk": "normal",
+      "deps": [
+        "p5-3"
+      ],
+      "labels": [
+        "phase:6",
+        "model:deepseek-v4-pro",
+        "kind:author",
+        "runs:non-apple"
+      ],
+      "deliverable": "MLX 8-bit quantization code for the DiT towers + a script to measure quantization error in isolation (run on Mac later).",
+      "instructions": "OPTIONAL, out of the core validation milestone. Quantization must be validated SEPARATELY from fidelity (do not quantize during parity gates). Provide a measurement harness comparing quant vs bf16 outputs.",
+      "model_override": "deepseek-v4-pro"
+    }
+  ],
+  "critical_path": [
+    "p0-3",
+    "p1-1",
+    "p1-2",
+    "p3-2a",
+    "p3-2b",
+    "p3-3",
+    "p5-3"
+  ],
+  "summary": {
+    "total_cards": 26,
+    "by_model": {
+      "claude-4.8": 5,
+      "claude-4.7": 3,
+      "deepseek-v4-pro": 18
+    },
+    "high_risk_cards": [
+      "p1-2",
+      "p3-2b",
+      "p3-3",
+      "p5-3"
+    ],
+    "note": "All cards run on non-Apple hardware. Mac/MLX execution and on-device parity confirmation are performed by the user via opencode and are intentionally absent from this board; MAC_RUNBOOK.md (p6-2) is the authored handoff.",
+    "by_model_override": {
+      "anthropic/claude-opus-4.8": 5,
+      "deepseek-v4-pro": 18,
+      "anthropic/claude-sonnet-4.7": 3
+    }
+  }
+}

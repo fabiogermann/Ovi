@@ -1,0 +1,8 @@
+ckpts/
+*.npz
+*.safetensors
+*.pth
+*.pt
+__pycache__/
+*.pyc
+.venv/
