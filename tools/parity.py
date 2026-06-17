@@ -165,6 +165,11 @@ def compare_arrays(
     }
 
 
+def _is_numeric(arr: np.ndarray) -> bool:
+    """Return True if the array dtype is numeric (int, float, complex)."""
+    return np.issubdtype(arr.dtype, np.number)
+
+
 def compare_npz(
     oracle_path: str | Path,
     candidate_path: str | Path,
@@ -214,10 +219,16 @@ def compare_npz(
     per_tensor: dict[str, Any] = {}
     shape_mismatches: list[str] = []
     overall_pass = True
+    meta_keys: list[str] = []
 
     for key in keys:
         a = oracle[key]
         b = candidate[key]
+
+        # Skip non-numeric (metadata) arrays
+        if not _is_numeric(a) or not _is_numeric(b):
+            meta_keys.append(key)
+            continue
         if a.shape != b.shape:
             shape_mismatches.append(f"{key}: {a.shape} vs {b.shape}")
             per_tensor[key] = {
@@ -243,6 +254,7 @@ def compare_npz(
         "shape_mismatches": shape_mismatches,
         "oracle_only": oracle_only,
         "candidate_only": candidate_only,
+        "meta_keys": meta_keys,
         "thresholds_used": thresholds,
     }
 
