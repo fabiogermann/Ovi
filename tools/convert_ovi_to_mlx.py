@@ -352,6 +352,17 @@ def convert_subsystem(
         mlx_weights[mlx_key] = mlx_tensor
 
     # 4. Validate strict coverage against manifest
+    #    §5.2 requires the converter to FAIL LOUDLY on key mismatch. For the
+    #    'dit' subsystem with validate=True, a missing manifest is itself a hard
+    #    error — silently skipping the strict check (the old behavior) could let
+    #    a partial / extra-key checkpoint through unnoticed.
+    if validate and subsystem == "dit" and not manifest_path:
+        raise ValueError(
+            "Strict coverage validation requested for the 'dit' subsystem but no "
+            "manifest_path was provided. Pass --manifest weights_manifest.json, or "
+            "explicitly opt out with --no-validate. Refusing to emit an unvalidated "
+            "dit checkpoint (§5.2: fail loudly on key mismatch)."
+        )
     if validate and subsystem == "dit" and manifest_path:
         manifest = load_manifest(manifest_path)
         manifest_tensors = manifest.get("tensors", [])
