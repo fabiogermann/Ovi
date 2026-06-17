@@ -984,6 +984,7 @@ def main(argv: list[str] | None = None) -> int:
             dump_e2e(args.out_path, args.seed, args.ckpt_path)
         elif args.command == "all":
             out_dir = args.out_dir
+            os.makedirs(out_dir, exist_ok=True)
             # Tier 1: RoPE (always available)
             if getattr(args, "torch", False):
                 dump_rope_torch(os.path.join(out_dir, "rope.npz"), args.seed)
