@@ -464,10 +464,16 @@ class WanModel(nn.Module):
         self.is_audio_type = modality == "audio"
         self.is_video_type = modality == "video"
         self.dim = dim
+        self.ffn_dim = ffn_dim
+        self.num_heads = num_heads
+        self.num_layers = num_layers
         self.freq_dim = freq_dim
         self.text_len = text_len
         self.out_dim = out_dim
         self.patch_size = patch_size
+        self.qk_norm = qk_norm
+        self.cross_attn_norm = cross_attn_norm
+        self.eps = eps
 
         # Patch embedding
         if self.is_audio_type:
@@ -484,8 +490,14 @@ class WanModel(nn.Module):
         # Head
         self.head = Head(dim, out_dim, patch_size)
 
-        # Block stack (SCAFFOLD — to be implemented by later tasks)
-        self.blocks = []  # type: ignore
+        # Block stack — 30 WanAttentionBlock layers (§2.2)
+        self.blocks = [
+            WanAttentionBlock(dim, ffn_dim, num_heads, qk_norm, cross_attn_norm, eps)
+            for _ in range(num_layers)
+        ]
+
+        # Precompute RoPE frequency tables
+        self.set_rope_params()
 
     def prepare_transformer_block_kwargs(
         self,
@@ -494,6 +506,7 @@ class WanModel(nn.Module):
         context: list[mx.array],
         seq_len: int,
         first_frame_is_clean: bool = False,
+        y: list[mx.array] | None = None,
     ) -> tuple[mx.array, mx.array, dict]:
         """Embed inputs for the transformer block stack.
 
@@ -514,10 +527,13 @@ class WanModel(nn.Module):
             e:        time embedding, shape [B, seq_len, dim].
             kwargs:   dict with e0, seq_lens, grid_sizes, freqs, context, context_lens.
         """
+        # ── i2v conditional input (CFG batch concat) ──
+        if y is not None:
+            x = [mx.concatenate([u, v], axis=0) for u, v in zip(x, y)]
+
         # ── patch embedding ──
         # x is list of [C, F, H, W] (video) or [L, C] (audio)
         x_patches = []
-        grid_dim = 1 if self.is_audio_type else 3
 
         for u in x:
             u = mx.expand_dims(u, axis=0)  # [...,] → [1, ...]
@@ -584,11 +600,57 @@ class WanModel(nn.Module):
             e=e0,               # [B, L, 6, dim] — per-layer modulation
             seq_lens=seq_lens,  # actual lengths per sample
             grid_sizes=grid_sizes,  # spatial grid
+            freqs=self.freqs,   # (cos, sin) mx arrays for RoPE
             context=context_emb,    # text conditioning
             context_lens=None,     # to be populated by higher-level orchestration
         )
 
         return x_stacked, e, kwargs
+
+    def set_rope_params(self):
+        """Precompute RoPE frequency tables as MLX arrays, stored on ``self.freqs``.
+
+        Mirrors PT ``WanModel.set_rope_params()`` (model.py L669-686).
+
+        Video: 3D-split freqs — cat of three bands [44, 42, 42].
+        Audio: scaled 1D freqs — 44 real dims at freqs_scaling=0.19676.
+        """
+        from .rope import build_audio_freqs, build_video_freqs
+        import mlx.core as mx
+
+        if self.is_audio_type:
+            cos, sin = build_audio_freqs(freqs_scaling=0.19676)
+        else:
+            cos, sin = build_video_freqs()
+        self.freqs = (mx.array(cos), mx.array(sin))
+
+    def forward(self, x, t, context, seq_len, y=None, first_frame_is_clean=False):
+        """Full tower forward: embed → all blocks → head + unpatchify.
+
+        Mirrors PT ``WanModel.forward()`` (model.py L825-878), dropping
+        gradient checkpointing and sequence-parallel paths (not needed on
+        a single M1 Pro).
+
+        Args:
+            x: list of per-sample inputs.
+               Video: each [C_in, F, H, W]  (C_in=48).
+               Audio: each [L, C_in]         (C_in=20).
+            t: diffusion timesteps [B].
+            context: list of per-sample umT5 hidden states [L_text, text_dim].
+            seq_len: max sequence length (with padding).
+            y: optional list of conditional inputs (i2v — stubbed for now).
+            first_frame_is_clean: i2v flag.
+
+        Returns:
+            List of per-sample output tensors (video or audio).
+        """
+        x_emb, e, kwargs = self.prepare_transformer_block_kwargs(
+            x=x, t=t, context=context, seq_len=seq_len,
+            y=y, first_frame_is_clean=first_frame_is_clean,
+        )
+        for block in self.blocks:
+            x_emb = block(x_emb, **kwargs)
+        return self.post_transformer_block_out(x_emb, kwargs["grid_sizes"], e)
 
     def unpatchify(self, x: mx.array, grid_sizes: mx.array) -> list[mx.array]:
         """Invert patch embedding: [B, L, prod(patch)*out] → list of [out, F, H, W].

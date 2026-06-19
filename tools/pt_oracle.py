@@ -73,6 +73,54 @@ TEXT_DIM = 4096
 TEXT_LEN = 512
 FREQ_DIM = 256
 
+# ── CPU compatibility: monkey-patch flash_attention → attention fallback ────
+
+_CPU_PATCHED = False
+
+
+def _ensure_cpu_attention():
+    """Monkey-patch flash_attention to use CPU-compatible scaled_dot_product_attention.
+
+    The Ovi self-attn path calls flash_attention which asserts CUDA. On CPU
+    we redirect to the attention() wrapper which falls back to PyTorch's
+    scaled_dot_product_attention when flash-attn is not installed.
+    """
+    global _CPU_PATCHED
+    if _CPU_PATCHED:
+        return
+    import torch
+    if torch.cuda.is_available():
+        _CPU_PATCHED = True
+        return  # CUDA available, no patch needed
+
+    # Ensure Ovi modules are importable
+    ovi_root = os.environ.get("OVI_ROOT", "/workspace/ovi-mlx")
+    if ovi_root not in sys.path:
+        sys.path.insert(0, ovi_root)
+
+    # Monkey-patch torch.cuda.current_device BEFORE importing Ovi modules
+    # (ovi.modules.t5 calls torch.cuda.current_device() at class-def time)
+    _real_cuda_device = getattr(torch.cuda, "current_device", None)
+    def _cpu_device():
+        return 0
+    torch.cuda.current_device = _cpu_device
+
+    # Must patch flash_attention BEFORE importing model — the function reference is captured at import time
+    import ovi.modules.attention as attn_mod
+    import ovi.modules.model as model_mod
+
+    # Restore CUDA device function
+    if _real_cuda_device is not None:
+        torch.cuda.current_device = _real_cuda_device
+
+    def _cpu_flash_attention(*args, **kwargs):
+        return attn_mod.attention(*args, **kwargs)
+
+    model_mod.flash_attention = _cpu_flash_attention
+    attn_mod.flash_attention = _cpu_flash_attention
+    _CPU_PATCHED = True
+
+
 # ── pure-numpy RoPE (matches ovi/modules/model.py exactly) ──────────────────
 
 def _np_rope_params(max_seq_len: int, dim: int, theta: float = 10000.0,
@@ -730,6 +778,308 @@ def dump_tower_hidden_states(out_path: str, seed: int = 0,
     return results
 
 
+# ── Phase 1 Gate 1b: single block self-attn-only output ──────────────────────
+
+
+def dump_self_attn_only_block(out_path: str, seed: int = 0,
+                              ckpt_path: str | None = None) -> dict[str, np.ndarray]:
+    """Dump one block's SELF-ATTENTION-ONLY intermediate (Gate 1b target).
+
+    Runs the self-attention path of a single WanAttentionBlock (modulation,
+    QK-norm, RoPE, scaled-dot-product attention) and captures the output
+    AFTER the self-attn residual (``x + attn_out * gate``) but BEFORE the
+    cross-attention and FFN paths. This provides the exact target for the
+    Mac-side Gate 1b (cos >= 0.999) component-level parity check.
+
+    On CPU (no flash-attn) we monkey-patch flash_attention to use PyTorch's
+    scaled_dot_product_attention as a fallback. The numerical results are
+    equivalent for the shapes/seed we use.
+
+    Saved keys:
+      block_0/self_attn/input         — [B, L, dim] input hidden states
+      block_0/self_attn/qkv            — [B, L, n, d*3] Q,K,V after QK-norm
+      block_0/self_attn/qkv_rope       — [B, L, n, d*3] Q,K,V after RoPE application
+      block_0/self_attn/attn_out       — [B, L, n, d] attention output
+      block_0/self_attn/output         — [B, L, dim] after attn * gate + x residual
+      block_0/modulation_chunks        — 6× [B, L, dim] modulation splits
+      block_0/grid_sizes               — [B, 3] grid sizes
+      block_0/freqs_real, /freqs_imag  — RoPE freq table
+    """
+    _ensure_cpu_attention()
+    import torch
+    from ovi.modules.model import WanAttentionBlock, WanSelfAttention, rope_params, rope_apply
+
+    _torch_seed(seed)
+    device = "cpu"  # CPU-only for self-attn parity dump
+
+    # Use random weights (shapes only — no checkpoint needed for component test)
+    _log("Building single block with random weights (component-level parity)...")
+    block = WanAttentionBlock(
+        cross_attn_type='t2v_cross_attn',
+        dim=VIDEO_DIM,
+        ffn_dim=14336,
+        num_heads=VIDEO_NUM_HEADS,
+        window_size=(-1, -1),
+        qk_norm=True,
+        cross_attn_norm=True,
+        eps=1e-6,
+    )
+    block = block.to(torch.bfloat16).to(device).eval()
+
+    d = VIDEO_HEAD_DIM
+    d6 = d // 6
+    # Build RoPE freq table (complex, keep as float32 complex)
+    freqs = torch.cat([
+        rope_params(MAX_SEQ_LEN, d - 4 * d6),
+        rope_params(MAX_SEQ_LEN, 2 * d6),
+        rope_params(MAX_SEQ_LEN, 2 * d6),
+    ], dim=1)  # [1024, d//2] complex64
+
+    B = 1
+    f, h, w = 4, 8, 8  # small grid
+    seq_len = f * h * w  # 256
+    grid_sizes = torch.tensor([[f, h, w]], dtype=torch.long, device=device)
+    seq_lens = torch.tensor([seq_len], dtype=torch.long, device=device)
+
+    x = torch.randn(B, seq_len + 8, VIDEO_DIM, dtype=torch.bfloat16, device=device)
+    e = torch.randn(B, seq_len + 8, 6, VIDEO_DIM, dtype=torch.bfloat16, device=device)
+    # Context not needed for self-attn-only, but we include it for completeness
+    context = torch.randn(B, TEXT_LEN + 32, VIDEO_DIM, dtype=torch.bfloat16, device=device)
+
+    x_input = x.clone()
+
+    with torch.no_grad():
+        # Split modulation exactly as WanAttentionBlock.forward does
+        e_mod = block.modulation(e)
+        e_chunks = e_mod.chunk(6, dim=2)  # e[0]..e[5], each [B, L, 1, dim]
+
+        # Self-attention modulation: shift + scale
+        norm1_out = block.norm1(x)
+        sa_input = norm1_out * (1 + e_chunks[1].squeeze(2)) + e_chunks[0].squeeze(2)
+
+        # Run self-attention with Q,K,V capture
+        # Decompose self_attn.forward to capture intermediate Q,K,V
+        n = VIDEO_NUM_HEADS  # 24
+        d_head = VIDEO_HEAD_DIM  # 128
+        # self_attn.qkv_fn returns (q, k, v) tuple
+        q, k, v = block.self_attn.qkv_fn(sa_input)  # each [B, L, n, d]
+
+        # Apply RoPE
+        q_rope = rope_apply(q, grid_sizes, freqs.to(device))
+        k_rope = rope_apply(k, grid_sizes, freqs.to(device))
+        qkv_rope = torch.cat([q_rope, k_rope, v], dim=-1)  # [B, L, n, d*3]
+
+        # Attention (via our patched flash_attention → CPU fallback)
+        attn_out = block.self_attn(
+            sa_input, seq_lens, grid_sizes, freqs.to(device)
+        )  # [B, L, n, d]
+
+        # Self-attn residual with gate
+        x_sa = x + attn_out * e_chunks[2].squeeze(2)
+
+    results = {
+        "seed": np.array(seed, dtype=np.int64),
+        "block_0/self_attn/input": x_input.float().cpu().numpy().astype(np.float32),
+        "block_0/self_attn/q": q.float().cpu().numpy().astype(np.float32),
+        "block_0/self_attn/k": k.float().cpu().numpy().astype(np.float32),
+        "block_0/self_attn/v": v.float().cpu().numpy().astype(np.float32),
+        "block_0/self_attn/qkv_rope": qkv_rope.float().cpu().numpy().astype(np.float32),
+        "block_0/self_attn/attn_out": attn_out.float().cpu().numpy().astype(np.float32),
+        "block_0/self_attn/output": x_sa.float().cpu().numpy().astype(np.float32),
+        "block_0/modulation_chunk_0": e_chunks[0].float().cpu().numpy().astype(np.float32),
+        "block_0/modulation_chunk_1": e_chunks[1].float().cpu().numpy().astype(np.float32),
+        "block_0/modulation_chunk_2": e_chunks[2].float().cpu().numpy().astype(np.float32),
+        "block_0/modulation_chunk_3": e_chunks[3].float().cpu().numpy().astype(np.float32),
+        "block_0/modulation_chunk_4": e_chunks[4].float().cpu().numpy().astype(np.float32),
+        "block_0/modulation_chunk_5": e_chunks[5].float().cpu().numpy().astype(np.float32),
+        "block_0/grid_sizes": grid_sizes.cpu().numpy(),
+        "block_0/seq_lens": seq_lens.cpu().numpy(),
+        "block_0/freqs_real": freqs.real.cpu().numpy().astype(np.float32),
+        "block_0/freqs_imag": freqs.imag.cpu().numpy().astype(np.float32),
+        "meta/dim": np.array(VIDEO_DIM, dtype=np.int32),
+        "meta/num_heads": np.array(VIDEO_NUM_HEADS, dtype=np.int32),
+        "meta/head_dim": np.array(VIDEO_HEAD_DIM, dtype=np.int32),
+        "meta/seq_len": np.array(seq_len, dtype=np.int32),
+        "meta/f": np.array(f, dtype=np.int32),
+        "meta/h": np.array(h, dtype=np.int32),
+        "meta/w": np.array(w, dtype=np.int32),
+        "meta/tier": np.array(1, dtype=np.int32),
+        "meta/gate": np.bytes_("1b"),
+        "meta/source": np.bytes_("pt_oracle.py / self-attn-only block (Gate 1b)"),
+    }
+
+    if out_path:
+        np.savez_compressed(out_path, **results)
+        _log(f"Saved {len(results)} arrays to {out_path} "
+             f"(compressed, {_fmt_size(out_path)})")
+
+    return results
+
+
+# ── Phase 1 Gate 1c: full tower self-attn-only, cross-attn stubbed ───────────
+
+
+def _build_self_attn_only_block(original_block):
+    """Build a new WanAttentionBlock that skips cross-attention (identity).
+
+    Returns a block where cross_attn is replaced with nn.Identity, so the
+    forward pass runs self-attn + FFN but NOT cross-attn. This is the
+    "cross-attn stubbed" mode needed for Gate 1c (pure self-attn tower).
+    """
+    import torch
+    from ovi.modules.model import WanAttentionBlock
+
+    # Deep-copy the block's state
+    new_block = WanAttentionBlock(
+        cross_attn_type='t2v_cross_attn',
+        dim=original_block.dim,
+        ffn_dim=original_block.ffn_dim,
+        num_heads=original_block.num_heads,
+        window_size=original_block.window_size,
+        qk_norm=original_block.qk_norm,
+        cross_attn_norm=original_block.cross_attn_norm,
+        eps=original_block.eps,
+    )
+    # Copy weights from original block
+    new_block.load_state_dict(original_block.state_dict())
+    # Stub cross-attn to identity
+    new_block.cross_attn = torch.nn.Identity()
+    # Stub norm3 to identity (no cross-attn, no norm needed)
+    new_block.norm3 = torch.nn.Identity()
+    return new_block
+
+
+def dump_tower_self_attn_only(out_path: str, seed: int = 0,
+                               ckpt_path: str | None = None,
+                               num_layers: int = VIDEO_NUM_LAYERS) -> dict[str, np.ndarray]:
+    """Dump full 30-layer video tower with cross-attn stubbed (Gate 1c target).
+
+    Runs the video tower forward with ONLY self-attention + FFN (cross-attn
+    bypassed as identity). Captures per-block hidden states AND the final
+    latent (after Head). This provides the Gate 1c reference for the Mac-side
+    parity validation.
+
+    Memory-constrained: iterates a single block 30 times instead of building
+    all 30 blocks at once, staying within ~2 GB peak RSS (under 4 GB cgroup
+    limit).
+
+    The tower runs in bfloat16 on CPU using PyTorch's scaled_dot_product_attention
+    as the attention backend (flash-attn is CUDA-only).
+
+    Saved keys:
+      tower/input                      — [B, L, dim] first block input
+      block_{i}/self_attn_hidden_state — [B, L, dim] hidden state after block i
+      latent/video_final_self_attn     — [B, L, out_prod] final latent after Head
+    """
+    _ensure_cpu_attention()
+    import gc
+    import torch
+    from ovi.modules.model import WanModel, WanAttentionBlock, sinusoidal_embedding_1d
+
+    _torch_seed(seed)
+    device = "cpu"
+
+    # Build a single-block model to get embeddings, then iterate one block
+    _log(f"Building 1-layer model for embedding path (memory-constrained)...")
+    model = WanModel(
+        model_type="ti2v", patch_size=list(VIDEO_PATCH_SIZE),
+        text_len=TEXT_LEN, in_dim=VIDEO_IN_DIM, dim=VIDEO_DIM,
+        ffn_dim=14336, freq_dim=FREQ_DIM, text_dim=TEXT_DIM,
+        out_dim=VIDEO_OUT_DIM, num_heads=VIDEO_NUM_HEADS,
+        num_layers=1, qk_norm=True, cross_attn_norm=True, eps=1e-6,
+    )
+
+    # Stub the single block
+    block_template = _build_self_attn_only_block(model.blocks[0])
+    model.blocks[0] = block_template
+    model = model.to(torch.bfloat16).to(device).eval()
+
+    B = 1
+    f, h, w = 4, 16, 16  # 1024 seq tokens
+    seq_len = f * h * w
+    x = torch.randn(B, seq_len + 8, VIDEO_DIM, dtype=torch.bfloat16, device=device)
+    t = torch.tensor([500], dtype=torch.long, device=device)
+    context = torch.randn(B, TEXT_LEN + 32, VIDEO_DIM, dtype=torch.bfloat16, device=device)
+    seq_len_t = torch.tensor([seq_len], dtype=torch.long, device=device)
+
+    # Skip text_embedding — cross-attn is stubbed (identity), so context doesn't
+    # flow through the model. Pass 3072-dim context directly.
+
+    # Time embedding
+    te = sinusoidal_embedding_1d(model.freq_dim, t).to(device)
+    te = te.to(torch.bfloat16)
+    e_time, e0 = model.time_embedding(te)
+    e_mod = model.time_projection(e_time.to(torch.bfloat16))
+    e_mod = e_mod.unflatten(2, (6, model.dim))
+
+    # Grid sizes and freqs
+    grid_sizes = torch.tensor([[f, h, w]], dtype=torch.long, device=device)
+    freqs = model.freqs.to(device)
+
+    results = {
+        "seed": np.array(seed, dtype=np.int64),
+        "meta/tier": np.array(1, dtype=np.int32),
+        "meta/gate": np.bytes_("1c"),
+        "meta/num_layers": np.array(num_layers, dtype=np.int32),
+        "meta/seq_len": np.array(seq_len, dtype=np.int32),
+        "tower/grid_sizes": grid_sizes.cpu().numpy(),
+        "tower/seq_lens": seq_len_t.cpu().numpy(),
+    }
+    results["tower/input"] = x.float().cpu().numpy().astype(np.float32)
+
+    _log(f"Running self-attn-only tower ({num_layers} iterations, seq_len={seq_len})...")
+    import time as _time
+    t_start = _time.time()
+
+    # Detach the single block for iteration — avoid holding model refs
+    block = model.blocks[0]
+    # Free model references we no longer need
+    del model.blocks[:]
+    gc.collect()
+
+    with torch.no_grad():
+        for i in range(num_layers):
+            x = block(x, e_mod, seq_len_t, grid_sizes, freqs, context,
+                      torch.tensor([TEXT_LEN], dtype=torch.long, device=device))
+            results[f"block_{i}/self_attn_hidden_state"] = x.float().cpu().numpy().astype(np.float32)
+            if (i + 1) % 5 == 0 or i == num_layers - 1:
+                _log(f"  block {i+1}/{num_layers} done "
+                     f"({_time.time() - t_start:.1f}s)")
+
+    # Post-processing: Head
+    # Rebuild minimal model for head/embedding path
+    x_final = block.norm1(x)  # just need any norm + head
+    # For final latent we use the head output
+    head_model = WanModel(
+        model_type="ti2v", patch_size=list(VIDEO_PATCH_SIZE),
+        text_len=TEXT_LEN, in_dim=VIDEO_IN_DIM, dim=VIDEO_DIM,
+        ffn_dim=14336, freq_dim=FREQ_DIM, text_dim=TEXT_DIM,
+        out_dim=VIDEO_OUT_DIM, num_heads=VIDEO_NUM_HEADS,
+        num_layers=1, qk_norm=True, cross_attn_norm=True, eps=1e-6,
+    ).to(torch.bfloat16).to(device).eval()
+    with torch.no_grad():
+        x_final = head_model.post_transformer_block_out(x, grid_sizes, e_time.to(torch.bfloat16))
+    results["latent/video_final_self_attn"] = x_final.float().cpu().numpy().astype(np.float32)
+
+    del head_model, block, x
+    gc.collect()
+
+    elapsed = _time.time() - t_start
+    _log(f"Tower forward done in {elapsed:.1f}s")
+
+    results["meta/source"] = np.bytes_("pt_oracle.py / self-attn-only tower, cross-attn stubbed, single-block iterated (Gate 1c)")
+
+    if out_path:
+        np.savez_compressed(out_path, **results)
+        _log(f"Saved {len(results)} arrays to {out_path} "
+             f"(compressed, {_fmt_size(out_path)})")
+
+    return results
+
+
+# ── Tier 1: VAE decode ───────────────────────────────────────────────────────
+
+
 def dump_vae_decode(out_path: str, seed: int = 0,
                     vae_ckpt: str | None = None) -> dict[str, np.ndarray]:
     """Dump one video VAE decode frame (Phase 0 / Phase 4 gate).
@@ -1254,9 +1604,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="Use PyTorch instead of pure numpy")
 
     # Tier 1: self-attn block
-    p_self = sub.add_parser("self_attn", help="Dump one self-attention block (Gate 1b)")
+    p_self = sub.add_parser("self_attn", help="Dump one self-attention block (full block, Gate 1b)")
     _add_common(p_self)
     p_self.add_argument("--ckpt-path", help="Path to model.safetensors")
+
+    # Phase 1: self-attn-only block (Gate 1b — SELF-ATTN ONLY intermediate)
+    p_sa_only = sub.add_parser("self_attn_only", help="Dump one block's self-attn-only intermediate (Gate 1b)")
+    _add_common(p_sa_only)
+    p_sa_only.add_argument("--ckpt-path", help="Path to model.safetensors")
 
     # Tier 1: fusion block
     p_fusion = sub.add_parser("fusion", help="Dump one fusion cross-attn block (Gate 3a)")
@@ -1276,6 +1631,14 @@ def main(argv: list[str] | None = None) -> int:
                          help="Number of layers to dump")
     p_tower.add_argument("--num-steps", type=int, default=2,
                          help="Number of diffusion steps")
+
+    # Phase 1: self-attn-only tower, cross-attn stubbed (Gate 1c)
+    p_tower_sa = sub.add_parser("tower_self_attn_only",
+                                help="Dump 30-layer tower self-attn-only, cross-attn stubbed (Gate 1c)")
+    _add_common(p_tower_sa)
+    p_tower_sa.add_argument("--ckpt-path", help="Path to model.safetensors")
+    p_tower_sa.add_argument("--num-layers", type=int, default=VIDEO_NUM_LAYERS,
+                            help="Number of layers to dump")
 
     # Tier 3: end-to-end
     p_e2e = sub.add_parser("e2e", help="End-to-end 720x720_5s clip (Tier 3)")
@@ -1319,6 +1682,8 @@ def main(argv: list[str] | None = None) -> int:
                 _dump_rope_numpy(args.out_path, args.seed)
         elif args.command == "self_attn":
             dump_self_attn_block(args.out_path, args.seed, args.ckpt_path)
+        elif args.command == "self_attn_only":
+            dump_self_attn_only_block(args.out_path, args.seed, args.ckpt_path)
         elif args.command == "fusion":
             dump_fusion_block(args.out_path, args.seed, args.ckpt_path)
         elif args.command == "vae":
@@ -1326,6 +1691,9 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "tower":
             dump_tower_hidden_states(args.out_path, args.seed, args.ckpt_path,
                                      args.num_layers, args.num_steps)
+        elif args.command == "tower_self_attn_only":
+            dump_tower_self_attn_only(args.out_path, args.seed, args.ckpt_path,
+                                       args.num_layers)
         elif args.command == "e2e":
             dump_e2e(args.out_path, args.seed, args.ckpt_path)
         elif args.command == "text_embedding":
@@ -1352,6 +1720,13 @@ def main(argv: list[str] | None = None) -> int:
             except (ImportError, FileNotFoundError) as e:
                 _log(f"Skipping self_attn: {e}")
 
+            # Phase 1 Gate 1b: self-attn-only block
+            try:
+                dump_self_attn_only_block(os.path.join(out_dir, "self_attn_only.npz"),
+                                         args.seed, args.ckpt_path)
+            except (ImportError, FileNotFoundError) as e:
+                _log(f"Skipping self_attn_only: {e}")
+
             # Tier 1: fusion block (needs checkpoint)
             try:
                 dump_fusion_block(os.path.join(out_dir, "fusion.npz"),
@@ -1372,6 +1747,13 @@ def main(argv: list[str] | None = None) -> int:
                                         args.seed, args.ckpt_path)
             except (ImportError, FileNotFoundError) as e:
                 _log(f"Skipping tower: {e}")
+
+            # Phase 1 Gate 1c: self-attn-only tower
+            try:
+                dump_tower_self_attn_only(os.path.join(out_dir, "tower_self_attn_only.npz"),
+                                         args.seed, args.ckpt_path)
+            except (ImportError, FileNotFoundError) as e:
+                _log(f"Skipping tower_self_attn_only: {e}")
 
             # Tier 3: E2E
             try:

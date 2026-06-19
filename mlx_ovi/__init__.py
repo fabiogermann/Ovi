@@ -7,8 +7,8 @@ and weight source; this package re-implements every module in `mlx.core` /
 
 Reference brief: mlx_port_docs/Ovi_MLX_port_plan.md
 
-Note: ``dit`` and ``attention`` require ``mlx.core`` (macOS Metal only).
-``rope`` is pure numpy and importable everywhere.
+Note: ``dit``, ``attention``, ``bigvgan``, and ``vae_decode`` require ``mlx.core``
+(macOS Metal only). ``rope`` is pure numpy and importable everywhere.
 """
 __version__ = "0.0.0.dev0"
 
@@ -67,4 +67,25 @@ def __getattr__(name: str):
         from .rope import cross_check; return cross_check
     if name == "sdpa_attention":
         from .attention import sdpa_attention; return sdpa_attention
+    # Audio decode (Phase 4)
+    if name == "Snake":
+        from .bigvgan import Snake; return Snake
+    if name == "SnakeBeta":
+        from .bigvgan import SnakeBeta; return SnakeBeta
+    if name == "Activation1d":
+        from .bigvgan import Activation1d; return Activation1d
+    if name == "AMPBlock1":
+        from .bigvgan import AMPBlock1; return AMPBlock1
+    if name == "BigVGAN":
+        from .bigvgan import BigVGAN; return BigVGAN
+    if name == "bigvgan_from_config":
+        from .bigvgan import bigvgan_from_config; return bigvgan_from_config
+    if name == "VAE_16k":
+        from .vae_decode import VAE_16k; return VAE_16k
+    if name == "VAE":
+        from .vae_decode import VAE; return VAE
+    if name == "Decoder1D":
+        from .vae_decode import Decoder1D; return Decoder1D
+    if name == "wrapped_decode":
+        from .vae_decode import wrapped_decode; return wrapped_decode
     raise AttributeError(f"module 'mlx_ovi' has no attribute {name!r}")
