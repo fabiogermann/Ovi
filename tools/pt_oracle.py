@@ -1164,7 +1164,7 @@ def dump_text_embedding(
         "seed": np.array(seed, dtype=np.int64),
         "text_embed/token_ids": token_ids.cpu().numpy().astype(np.int32),
         "text_embed/attention_mask": attention_mask.cpu().numpy().astype(bool),
-        "text_embed/t5_output": t5_output.cpu().numpy().astype(np.float32),
+        "text_embed/t5_output": t5_output.cpu().float().numpy().astype(np.float32),
         "text_embed/prompts": np.array([p.encode("utf-8") for p in prompts], dtype=object),
         "text_embed/meta/text_len": np.array(TEXT_LEN, dtype=np.int32),
         "text_embed/meta/t5_dim": np.array(4096, dtype=np.int32),
