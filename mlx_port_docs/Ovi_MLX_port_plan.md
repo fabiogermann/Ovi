@@ -240,3 +240,13 @@ A component that fails its gate **blocks the phase.** RoPE and fusion are the ex
 - The two things that will break: **3D-split RoPE numerics** and the **fusion coupling**. Gate them hard against the oracle before scaling to 30 layers.
 - Use PT-CPU shortcuts for **T5** and **audio decode** to reach end-to-end fast, then port them.
 - Target is **correct low-res output on M1 Pro/64GB**, bf16, no quantization, speed irrelevant. Ship `VALIDATION.md` with the parity numbers.
+
+
+---
+## ⚠️ Mac/Metal revalidation TODO (added during off-Apple execution)
+
+**p2-1 (umT5 precompute) — accepted with limitations:**
+- Off-Apple run produced a VALID single-prompt umT5 oracle dump (`data/oracle_text_embed.npz`) + the MLX feed-format spec. This is sufficient to lock the feed format.
+- NOT done off-Apple (deferred to Mac): (1) the full 7-prompt batch — CPU T5 encoding is ~10 min/prompt, exceeds the worker iteration budget; (2) the DiT `text_embedding` layer application — `model.safetensors` (DiT weights) was not on disk, so `has_dit_embedding=False` and MLX consumers must apply the DiT text_embedding layer themselves.
+
+**ACTION on Mac (M1 Pro / Metal):** Re-run the umT5 precompute for the FULL prompt set with DiT weights present, and re-validate the text_embedding oracle end-to-end (Gate 2) against the real DiT text_embedding layer. Add this to MAC_RUNBOOK.md (p6-2) as an explicit Gate-2 revalidation step. The single-prompt off-Apple dump is the format reference, not the final validated artifact.
