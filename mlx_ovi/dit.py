@@ -156,10 +156,12 @@ class WanRMSNorm(nn.Module):
         self.weight = mx.ones(dim)  # learned parameter
 
     def __call__(self, x: mx.array) -> mx.array:
-        # Force bf16 arithmetic
+        # Force bf16 arithmetic. RMSNorm: x / sqrt(mean(x^2)+eps).
+        # FIX (p1-3b review t_0f634167): was x*rsqrt(sqrt(mean(x^2)+eps)) which
+        # divides by the FOURTH root; PT ref (model.py L179-182) is rsqrt(mean+eps).
         x_bf16 = x.astype(mx.bfloat16)
-        rms = mx.sqrt(mx.mean(x_bf16 * x_bf16, axis=-1, keepdims=True) + self.eps)
-        x_norm = x_bf16 * mx.rsqrt(rms)
+        var = mx.mean(x_bf16 * x_bf16, axis=-1, keepdims=True)
+        x_norm = x_bf16 * mx.rsqrt(var + self.eps)
         out = x_norm.astype(x.dtype) * self.weight.astype(mx.bfloat16)
         return out
 
