@@ -249,8 +249,11 @@ def single_fusion_block_forward(
         (updated_vid, updated_audio) — both [B, L, dim].
     """
     # ── Step 1: Audio modulation + self-attention ──
-    assert audio_e.shape[2] == 6, (
+    assert len(audio_e.shape) == 4 and audio_e.shape[2] == 6, (
         f"audio_e must be [B, L, 6, dim], got {audio_e.shape}"
+    )
+    assert audio_e.shape[1] == audio.shape[1], (
+        f"audio_e seq dim {audio_e.shape[1]} != audio seq dim {audio.shape[1]}"
     )
     # Modulation + chunk into 6
     audio_e_mod = audio_block.modulation(audio_e)  # [B, L, 6, dim], bf16
@@ -273,8 +276,11 @@ def single_fusion_block_forward(
     audio = audio + audio_y * ae[2].squeeze(2).astype(audio.dtype)
 
     # ── Step 2: Video modulation + self-attention ──
-    assert vid_e.shape[2] == 6, (
+    assert len(vid_e.shape) == 4 and vid_e.shape[2] == 6, (
         f"vid_e must be [B, L, 6, dim], got {vid_e.shape}"
+    )
+    assert vid_e.shape[1] == vid.shape[1], (
+        f"vid_e seq dim {vid_e.shape[1]} != vid seq dim {vid.shape[1]}"
     )
     vid_e_mod = vid_block.modulation(vid_e)  # [B, L, 6, dim], bf16
     ve = [

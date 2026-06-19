@@ -942,8 +942,11 @@ def _build_self_attn_only_block(original_block):
     )
     # Copy weights from original block
     new_block.load_state_dict(original_block.state_dict())
-    # Stub cross-attn to identity
-    new_block.cross_attn = torch.nn.Identity()
+    # Stub cross-attn to multi-arg identity (called as cross_attn(norm3(x), context, context_lens))
+    class _MultiArgIdentity(torch.nn.Module):
+        def forward(self, x, *args, **kwargs):
+            return x
+    new_block.cross_attn = _MultiArgIdentity()
     # Stub norm3 to identity (no cross-attn, no norm needed)
     new_block.norm3 = torch.nn.Identity()
     return new_block
@@ -1128,6 +1131,222 @@ def dump_vae_decode(out_path: str, seed: int = 0,
     if out_path:
         np.savez_compressed(out_path, **results)
         _log(f"Saved {len(results)} arrays to {out_path}")
+
+    return results
+
+
+# ── Phase 4: Audio decode (TOD VAE + BigVGAN) ───────────────────────────────
+
+def dump_audio_decode(
+    out_path: str,
+    seed: int = 0,
+    vae_ckpt: str | None = None,
+    bigvgan_ckpt: str | None = None,
+    audio_latent_path: str | None = None,
+    latent_len: int = 157,
+) -> dict[str, np.ndarray]:
+    """Phase 4-2 oracle: audio latent → mel → waveform (Gate 4 target).
+
+    Dumps the full PT audio decode chain for parity validation:
+      1. Random audio latent (or from file) [1, 20, L]
+      2. TOD VAE decode → mel [1, 80, L_mel]
+      3. BigVGAN vocode → waveform [1, 1, T_wav]
+
+    When checkpoints are available (vae_ckpt, bigvgan_ckpt), loads real weights.
+    Otherwise falls back to random weights for shape/API validation.
+
+    Saved keys (naming convention uses '/' namespace separator):
+      audio_decode/seed                     — random seed (int64)
+      audio_decode/latent_input             — [1, 20, L] audio latent
+      audio_decode/mel                      — [1, 80, L_mel] VAE decoder output
+      audio_decode/waveform                 — [1, 1, T_wav] BigVGAN output
+      audio_decode/vae/data_mean            — [1, 80, 1] VAE data_mean
+      audio_decode/vae/data_std             — [1, 80, 1] VAE data_std
+      audio_decode/vae/embed_dim            — 20
+      audio_decode/vae/data_dim             — 80  
+      audio_decode/bigvgan/num_upsamples    — 6
+      audio_decode/meta/has_real_weights    — bool: whether real checkpoints used
+      meta/tier                             — 4
+      meta/gate                             — 4
+      meta/source                           — description string
+    """
+    _torch_seed(seed)
+    import torch
+    device = "cpu"
+
+    # Ensure OVI_ROOT is on sys.path before imports
+    ovi_root = os.environ.get("OVI_ROOT", "/workspace/Ovi")
+    if ovi_root not in sys.path:
+        sys.path.insert(0, ovi_root)
+
+    # ── 1. Monkey-patch torch.cuda for CPU import ─────────────────────────
+    _real_cuda_device = getattr(torch, "current_device", None)
+    def _cpu_device():
+        return 0
+
+    # Must patch BEFORE importing ovi.modules (t5.py default arg triggers it)
+    torch.cuda.current_device = _cpu_device
+
+    try:
+        from ovi.modules.mmaudio.ext.autoencoder.vae import VAE_16k, Decoder1D
+    except ImportError as e:
+        _log(f"Audio VAE import unavailable: {e}")
+        if _real_cuda_device is not None:
+            torch.cuda.current_device = _real_cuda_device
+        results = {
+            "seed": np.array(seed, dtype=np.int64),
+            "meta/tier": np.array(4, dtype=np.int32),
+            "meta/error": np.bytes_(f"Audio VAE not available: {e}"),
+        }
+        if out_path:
+            np.savez_compressed(out_path, **results)
+        return results
+
+    try:
+        from ovi.modules.mmaudio.ext.bigvgan.models import BigVGANVocoder
+    except ImportError as e:
+        _log(f"BigVGAN import unavailable: {e}")
+        if _real_cuda_device is not None:
+            torch.cuda.current_device = _real_cuda_device
+        results = {
+            "seed": np.array(seed, dtype=np.int64),
+            "meta/tier": np.array(4, dtype=np.int32),
+            "meta/error": np.bytes_(f"BigVGAN not available: {e}"),
+        }
+        if out_path:
+            np.savez_compressed(out_path, **results)
+        return results
+
+    # Restore CUDA device function
+    if _real_cuda_device is not None:
+        torch.cuda.current_device = _real_cuda_device
+
+    has_real_weights = False
+
+    # ── 2. Create VAE ─────────────────────────────────────────────────────
+    vae = VAE_16k()
+    if vae_ckpt and os.path.exists(vae_ckpt):
+        _log(f"Loading VAE weights from {vae_ckpt} ...")
+        state = torch.load(vae_ckpt, map_location="cpu", weights_only=True)
+        vae.load_state_dict(state, strict=True)
+        has_real_weights = True
+    else:
+        _log("WARNING: No VAE checkpoint; using random weights (shapes only).")
+    vae.remove_weight_norm()
+    vae = vae.to(device).eval()
+    for p in vae.parameters():
+        p.requires_grad_(False)
+
+    # ── 3. Create BigVGAN ─────────────────────────────────────────────────
+    from omegaconf import OmegaConf
+    bigvgan_cfg_path = os.path.join(
+        os.environ.get("OVI_ROOT", "/workspace/Ovi"),
+        "ovi/modules/mmaudio/ext/bigvgan/bigvgan_vocoder.yml",
+    )
+    vocoder_cfg = OmegaConf.load(bigvgan_cfg_path)
+    bigvgan = BigVGANVocoder(vocoder_cfg)
+    if bigvgan_ckpt and os.path.exists(bigvgan_ckpt):
+        _log(f"Loading BigVGAN weights from {bigvgan_ckpt} ...")
+        ckpt = torch.load(bigvgan_ckpt, map_location="cpu", weights_only=True)
+        bigvgan.load_state_dict(ckpt["generator"], strict=True)
+        has_real_weights = has_real_weights and True
+    else:
+        _log("WARNING: No BigVGAN checkpoint; using random weights (shapes only).")
+        has_real_weights = False
+    bigvgan.remove_weight_norm()
+    bigvgan = bigvgan.to(device).eval()
+    for p in bigvgan.parameters():
+        p.requires_grad_(False)
+
+    # ── 4. Generate or load audio latent ──────────────────────────────────
+    if audio_latent_path and os.path.exists(audio_latent_path):
+        _log(f"Loading audio latent from {audio_latent_path} ...")
+        latent_data = np.load(audio_latent_path)
+        # Support various key names: 'latent/audio_final', 'z', or first array
+        for key in ("latent/audio_final", "audio_latent", "z"):
+            if key in latent_data:
+                z = torch.from_numpy(latent_data[key].astype(np.float32))
+                break
+        else:
+            # Take first numeric array
+            for key in sorted(latent_data.files):
+                arr = latent_data[key]
+                if arr.dtype.kind in "fi":
+                    z = torch.from_numpy(arr.astype(np.float32))
+                    break
+            else:
+                z = torch.randn(1, 20, latent_len)
+        if z.dim() == 2:
+            # [L, 20] → transpose and batch
+            z = z.T.unsqueeze(0)  # [1, 20, L]
+        elif z.dim() == 3 and z.shape[1] != 20:
+            z = z.permute(0, 2, 1)  # [B, L, 20] → [B, 20, L]
+    else:
+        _log("Generating random audio latent (seed fixed)...")
+        rng = torch.Generator(device=device)
+        rng.manual_seed(seed)
+        z = torch.randn(1, 20, latent_len, generator=rng, device=device)
+
+    z = z.to(device=device, dtype=torch.float32)
+    _log(f"Audio latent shape: {z.shape}")
+
+    # ── 5. VAE decode: latent → mel ───────────────────────────────────────
+    _log("Running TOD VAE decode (latent → mel) ...")
+    with torch.no_grad():
+        mel = vae.decode(z, unnormalize=True)
+    _log(f"Mel shape: {mel.shape} (expected [1, 80, L_mel])")
+
+    # ── 6. BigVGAN vocode: mel → waveform ────────────────────────────────
+    _log("Running BigVGAN vocode (mel → waveform) ...")
+    with torch.no_grad():
+        waveform = bigvgan(mel)
+    _log(f"Waveform shape: {waveform.shape}, range: [{waveform.min():.4f}, {waveform.max():.4f}]")
+
+    # ── 7. Validate output sanity ─────────────────────────────────────────
+    # Latent should have reasonable magnitude
+    lt_mean = float(z.abs().mean())
+    lt_std = float(z.std())
+    _log(f"Latent stats: mean_abs={lt_mean:.4f}, std={lt_std:.4f}")
+
+    # Mel should be non-trivial
+    mel_range = float(mel.max() - mel.min())
+    _log(f"Mel range: {mel_range:.4f}")
+
+    # Waveform should be in [-1, 1] range (tanh output)
+    wav_min = float(waveform.min())
+    wav_max = float(waveform.max())
+    wav_ok = (-1.1 <= wav_min <= 1.1) and (-1.1 <= wav_max <= 1.1) and waveform.shape[1] == 1
+    _log(f"Waveform sanity: min={wav_min:.4f}, max={wav_max:.4f}, "
+         f"channels={waveform.shape[1]}, {'OK' if wav_ok else 'WARN'}")
+
+    # ── 8. Pack results ───────────────────────────────────────────────────
+    results = {
+        "seed": np.array(seed, dtype=np.int64),
+        "audio_decode/latent_input": z.cpu().numpy().astype(np.float32),
+        "audio_decode/mel": mel.cpu().numpy().astype(np.float32),
+        "audio_decode/waveform": waveform.cpu().numpy().astype(np.float32),
+        "audio_decode/vae/data_mean": vae.data_mean.cpu().numpy().astype(np.float32),
+        "audio_decode/vae/data_std": vae.data_std.cpu().numpy().astype(np.float32),
+        "audio_decode/vae/embed_dim": np.array(20, dtype=np.int32),
+        "audio_decode/vae/data_dim": np.array(80, dtype=np.int32),
+        "audio_decode/bigvgan/num_upsamples": np.array(6, dtype=np.int32),
+        "audio_decode/bigvgan/upsample_rates": np.array([4, 4, 2, 2, 2, 2], dtype=np.int32),
+        "audio_decode/bigvgan/sample_rate": np.array(16000, dtype=np.int32),
+        "audio_decode/meta/latent_len": np.array(latent_len, dtype=np.int32),
+        "audio_decode/meta/mel_len": np.array(mel.shape[2], dtype=np.int32),
+        "audio_decode/meta/waveform_len": np.array(waveform.shape[2], dtype=np.int32),
+        "audio_decode/meta/has_real_weights": np.array(has_real_weights, dtype=bool),
+        "meta/tier": np.array(4, dtype=np.int32),
+        "meta/gate": np.bytes_("4"),
+        "meta/source": np.bytes_(
+            "pt_oracle.py / PyTorch audio decode (TOD VAE + BigVGAN v1/16k)"
+        ),
+    }
+
+    if out_path:
+        np.savez_compressed(out_path, **results)
+        _log(f"Saved {len(results)} arrays to {out_path} "
+             f"(compressed, {_fmt_size(out_path)})")
 
     return results
 
@@ -1646,6 +1865,15 @@ def main(argv: list[str] | None = None) -> int:
     p_text.add_argument("--prompt", action="append", dest="prompts",
                         help="Prompt to encode (repeatable; defaults to built-in test prompts)")
 
+    # Phase 4: audio decode
+    p_audio = sub.add_parser("audio_decode", help="Audio latent → mel → waveform (Gate 4)")
+    _add_common(p_audio)
+    p_audio.add_argument("--vae-ckpt", help="Path to MMAudio VAE checkpoint (v1-16.pth)")
+    p_audio.add_argument("--bigvgan-ckpt", help="Path to BigVGAN checkpoint (best_netG.pt)")
+    p_audio.add_argument("--latent-path", help="Path to audio latent .npz (if absent, random)")
+    p_audio.add_argument("--latent-len", type=int, default=157,
+                         help="Length of random latent (default: 157)")
+
     # All gates
     p_all = sub.add_parser("all", help="Dump all available tiers")
     p_all.add_argument("--out-dir", required=True, help="Output directory for .npz files")
@@ -1695,6 +1923,14 @@ def main(argv: list[str] | None = None) -> int:
                 tokenizer_path=getattr(args, "tokenizer_path", None),
                 dit_ckpt=getattr(args, "dit_ckpt", None),
                 prompts=getattr(args, "prompts", None),
+            )
+        elif args.command == "audio_decode":
+            dump_audio_decode(
+                args.out_path, args.seed,
+                vae_ckpt=getattr(args, "vae_ckpt", None),
+                bigvgan_ckpt=getattr(args, "bigvgan_ckpt", None),
+                audio_latent_path=getattr(args, "latent_path", None),
+                latent_len=getattr(args, "latent_len", 157),
             )
         elif args.command == "all":
             out_dir = args.out_dir
