@@ -1,0 +1,16 @@
+import numpy as np
+
+data = np.load('/workspace/ovi-mlx/data/oracle_text_embed.npz')
+print('Keys:', list(data.keys()))
+print()
+for k in data:
+    v = data[k]
+    if v.dtype == object:
+        print(f'{k}: dtype=object, shape={v.shape}, value={v}')
+    elif v.ndim == 0:
+        print(f'{k}: {v.item()}')
+    else:
+        print(f'{k}: shape={v.shape}, dtype={v.dtype}, min={v.min():.4f}, max={v.max():.4f}, mean={v.mean():.4f}')
+print()
+t5 = data['text_embed/t5_output']
+print(f'T5 output: shape={t5.shape}, range=[{t5.min():.6g}, {t5.max():.6g}]')
