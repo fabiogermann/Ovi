@@ -40,7 +40,7 @@ Produced by `tools/pt_oracle.py text_embedding` and stored in
     import mlx.core as mx
 
     # Load cached embeddings
-    data = np.load("data/oracle_text_embed.npz")
+    data = np.load("data/oracle_text_embed.npz", allow_pickle=True)
     t5_output = mx.array(data["text_embed/t5_output"])          # [B, 512, 4096]
     mask = mx.array(data["text_embed/attention_mask"])          # [B, 512]
 
@@ -97,7 +97,7 @@ def load_cached_embeddings(npz_path: str) -> dict:
 
     Returns a dict with mx.array values ready for the MLX DiT.
     """
-    data = np.load(npz_path)
+    data = np.load(npz_path, allow_pickle=True)
     result = {
         "token_ids": mx.array(data["text_embed/token_ids"]),
         "attention_mask": mx.array(data["text_embed/attention_mask"]),
