@@ -1005,16 +1005,17 @@ def dump_tower_self_attn_only(out_path: str, seed: int = 0,
     # Skip text_embedding — cross-attn is stubbed (identity), so context doesn't
     # flow through the model. Pass 3072-dim context directly.
 
-    # Time embedding
-    te = sinusoidal_embedding_1d(model.freq_dim, t).to(device)
-    te = te.to(torch.bfloat16)
-    e_time, e0 = model.time_embedding(te)
-    e_mod = model.time_projection(e_time.to(torch.bfloat16))
-    e_mod = e_mod.unflatten(2, (6, model.dim))
-
     # Grid sizes and freqs
     grid_sizes = torch.tensor([[f, h, w]], dtype=torch.long, device=device)
     freqs = model.freqs.to(device)
+
+    # Time embedding — expand t to [B, seq_len] first, matching PT WanModel
+    t_expanded = t.unsqueeze(1).expand(B, seq_len + 8).contiguous()  # [B, L_with_pad]
+    te = sinusoidal_embedding_1d(model.freq_dim, t_expanded.reshape(-1)).to(device)
+    te = te.reshape(1, seq_len + 8, model.freq_dim)              # [B, L, freq_dim]
+    e_time = model.time_embedding(te.to(torch.bfloat16))         # [B, L, dim] for Head
+    e_mod = model.time_projection(e_time)                         # [B, L, 18432]
+    e_mod = e_mod.unflatten(2, (6, model.dim))                   # [B, L, 6, dim] for blocks
 
     results = {
         "seed": np.array(seed, dtype=np.int64),
@@ -1047,21 +1048,12 @@ def dump_tower_self_attn_only(out_path: str, seed: int = 0,
                      f"({_time.time() - t_start:.1f}s)")
 
     # Post-processing: Head
-    # Rebuild minimal model for head/embedding path
-    x_final = block.norm1(x)  # just need any norm + head
-    # For final latent we use the head output
-    head_model = WanModel(
-        model_type="ti2v", patch_size=list(VIDEO_PATCH_SIZE),
-        text_len=TEXT_LEN, in_dim=VIDEO_IN_DIM, dim=VIDEO_DIM,
-        ffn_dim=14336, freq_dim=FREQ_DIM, text_dim=TEXT_DIM,
-        out_dim=VIDEO_OUT_DIM, num_heads=VIDEO_NUM_HEADS,
-        num_layers=1, qk_norm=True, cross_attn_norm=True, eps=1e-6,
-    ).to(torch.bfloat16).to(device).eval()
+    # Use the model's head directly (already bf16)
     with torch.no_grad():
-        x_final = head_model.post_transformer_block_out(x, grid_sizes, e_time.to(torch.bfloat16))
+        x_final = model.head(x, e_time.to(torch.bfloat16))
     results["latent/video_final_self_attn"] = x_final.float().cpu().numpy().astype(np.float32)
 
-    del head_model, block, x
+    del block, x
     gc.collect()
 
     elapsed = _time.time() - t_start
