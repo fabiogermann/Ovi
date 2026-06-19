@@ -1096,41 +1096,59 @@ def dump_text_embedding(
         return 0
     torch.cuda.current_device = _cpu_device
 
-    from ovi.modules.t5 import T5EncoderModel
+    # Patch init_weights to avoid allocating fp32 random weights before state dict load
+    import ovi.modules.t5 as _t5_mod
+    _orig_init_weights = _t5_mod.init_weights
+    _t5_mod.init_weights = lambda m: None
+
+    from ovi.modules.t5 import T5Encoder
+
+    _t5_mod.init_weights = _orig_init_weights  # restore
 
     if _real_cuda_device is not None:
         torch.cuda.current_device = _real_cuda_device
 
-    _log(f"Loading umT5-xxl encoder via T5EncoderModel wrapper (meta device) ...")
-    # Use meta device to avoid allocating real memory for initial random weights
+    _log("Creating T5Encoder on meta device (no real memory until state dict load)...")
     with torch.device('meta'):
-        t5_model = T5EncoderModel(
-            text_len=TEXT_LEN,
-            dtype=torch.bfloat16,
-            device="cpu",
-            checkpoint_path=None,  # load manually to avoid double allocation
-            tokenizer_path=tokenizer_path,
-            cpu_offload=True,
+        encoder = T5Encoder(
+            vocab=256384,
+            dim=4096,
+            dim_attn=4096,
+            dim_ffn=10240,
+            num_heads=64,
+            num_layers=24,
+            num_buckets=32,
+            shared_pos=False,
+            dropout=0.1,
         )
-    encoder = t5_model.model
-    tokenizer = t5_model.tokenizer
+    _log(f"Meta model created: {sum(p.numel() for p in encoder.parameters()):,} params")
 
-    # Load weights (allocate real memory only now)
+    # Load weights (this materializes real tensors)
     _log(f"Loading T5 weights from {t5_ckpt} ...")
     state = torch.load(t5_ckpt, map_location="cpu", mmap=True)
     encoder.load_state_dict(state, strict=True, assign=True)
     del state
-    encoder = encoder.to(dtype=torch.bfloat16)
+    encoder = encoder.to(dtype=torch.bfloat16).eval().requires_grad_(False)
     _log("T5 encoder loaded and frozen.")
 
     # ── 2. Tokenize ──────────────────────────────────────────────────────
 
-    # Tokenize with the T5EncoderModel's tokenizer (auto-pads to text_len=512)
+    # Load tokenizer from local path
+    from transformers import AutoTokenizer
+    _log(f"Loading tokenizer from {tokenizer_path} ...")
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
+
+    # Tokenize with padding to text_len=512 (matching HuggingfaceTokenizer behavior)
     _log(f"Tokenizing {len(prompts)} prompts ...")
-    ids, mask = tokenizer(
-        prompts, return_mask=True, add_special_tokens=True)
-    token_ids = ids.to(device)          # [B, 512]
-    attention_mask = mask.to(device)     # [B, 512]
+    enc = tokenizer(
+        prompts,
+        padding="max_length",
+        truncation=True,
+        max_length=TEXT_LEN,
+        return_tensors="pt",
+    )
+    token_ids = enc["input_ids"].to(device)          # [B, 512]
+    attention_mask = enc["attention_mask"].to(device)  # [B, 512]
 
     B = len(prompts)
     _log(f"Tokenized {B} prompts → {token_ids.shape} (text_len={TEXT_LEN})")
