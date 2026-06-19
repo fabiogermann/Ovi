@@ -331,6 +331,159 @@ def rope_apply(x, grid_sizes, freqs):
         return rope_apply_1d(x, grid_sizes, freqs)
 
 
+# ── MLX-native RoPE (uses mlx.core arrays, for WanAttentionBlock runtime) ───
+
+def _as_mlx(arr: np.ndarray) -> "mx.array":
+    """Convert a numpy array to an MLX array without importing mlx at module level."""
+    import mlx.core as mx
+    return mx.array(arr)
+
+
+def mlx_rope_apply_3d(x: "mx.array", grid_sizes: "mx.array",
+                       freqs: tuple["mx.array", "mx.array"]) -> "mx.array":
+    """Apply 3D-split RoPE to video q/k tensors using MLX operations.
+
+    Loop over the batch because per-sample spatial dimensions (F,H,W) differ
+    and MLX does not support ragged batching natively.
+
+    Args:
+        x: [B, L, num_heads, head_dim] in fp32.
+        grid_sizes: [B, 3] int tensor (F, H, W per sample).
+        freqs: (cos_full, sin_full) each [max_seq_len, head_dim//2] fp32.
+
+    Returns:
+        Rotated tensor, same shape as x, fp32.
+    """
+    import mlx.core as mx
+
+    cos_full, sin_full = freqs
+    B, L, n, d = x.shape
+    c = d // 2              # total complex dims (64)
+    c3 = c // 3             # 21
+
+    # Split freqs into 3 bands: [22, 21, 21] complex dims
+    split_c = [c - 2 * c3, c3, c3]
+
+    cos0 = cos_full[:, :split_c[0]]
+    cos1 = cos_full[:, split_c[0]:split_c[0] + split_c[1]]
+    cos2 = cos_full[:, split_c[0] + split_c[1]:]
+
+    sin0 = sin_full[:, :split_c[0]]
+    sin1 = sin_full[:, split_c[0]:split_c[0] + split_c[1]]
+    sin2 = sin_full[:, split_c[0] + split_c[1]:]
+
+    # Convert grid_sizes to numpy for per-sample indexing
+    gs_np = np.array(grid_sizes).astype(int)
+
+    cos_full_np = np.array(cos_full)
+    sin_full_np = np.array(sin_full)
+
+    output = []
+    for i in range(B):
+        f = int(gs_np[i, 0])
+        h = int(gs_np[i, 1])
+        w = int(gs_np[i, 2])
+        seq_len = f * h * w
+
+        # Build per-token cos/sin via spatial broadcast (numpy for indexing)
+        cos_i_np = np.concatenate([
+            np.repeat(cos_full_np[:f, :split_c[0]], h * w, axis=0),
+            np.tile(np.repeat(cos_full_np[:h, split_c[0]:split_c[0] + split_c[1]], w, axis=0), (f, 1)),
+            np.tile(cos_full_np[:w, split_c[0] + split_c[1]:], (f * h, 1)),
+        ], axis=1)  # [seq_len, 64]
+
+        sin_i_np = np.concatenate([
+            np.repeat(sin_full_np[:f, :split_c[0]], h * w, axis=0),
+            np.tile(np.repeat(sin_full_np[:h, split_c[0]:split_c[0] + split_c[1]], w, axis=0), (f, 1)),
+            np.tile(sin_full_np[:w, split_c[0] + split_c[1]:], (f * h, 1)),
+        ], axis=1)
+
+        cos_i = mx.array(cos_i_np[:, None, :])   # [seq_len, 1, 64]
+        sin_i = mx.array(sin_i_np[:, None, :])
+
+        # Apply real rotation
+        x_i = x[i, :seq_len].reshape(seq_len, n, c, 2)
+
+        a = x_i[..., 0]  # [seq_len, n, c]
+        b = x_i[..., 1]
+
+        a_new = a * cos_i - b * sin_i
+        b_new = a * sin_i + b * cos_i
+
+        x_i_out = mx.stack([a_new, b_new], axis=-1).reshape(seq_len, n, d)
+
+        if seq_len < L:
+            x_i_out = mx.concatenate([x_i_out, x[i, seq_len:]], axis=0)
+
+        output.append(x_i_out)
+
+    return mx.stack(output)
+
+
+def mlx_rope_apply_1d(x: "mx.array", grid_sizes: "mx.array",
+                       freqs: tuple["mx.array", "mx.array"]) -> "mx.array":
+    """Apply scaled 1D RoPE to audio q/k tensors using MLX operations.
+
+    Args:
+        x: [B, L, num_heads, head_dim] in fp32.
+        grid_sizes: [B, 1] int tensor (seq_len per sample).
+        freqs: (cos, sin) each [max_seq_len, (d-4*(d//6))//2] fp32.
+
+    Returns:
+        Rotated tensor, same shape as x, fp32.
+    """
+    import mlx.core as mx
+
+    cos, sin = freqs
+    B, L, n, d = x.shape
+    c = d // 2
+    c_rope = cos.shape[1]  # 22 for audio
+
+    gs_np = np.array(grid_sizes).astype(int)
+    cos_np = np.array(cos)
+    sin_np = np.array(sin)
+
+    output = []
+    for i in range(B):
+        l = int(gs_np[i, 0])
+        seq_len = l
+
+        x_i = x[i, :seq_len].reshape(seq_len, n, c, 2)
+
+        a_rope = x_i[:, :, :c_rope, 0]
+        b_rope = x_i[:, :, :c_rope, 1]
+        a_pass = x_i[:, :, c_rope:, 0]
+        b_pass = x_i[:, :, c_rope:, 1]
+
+        c_brd = mx.array(cos_np[:seq_len, None, :])  # [seq_len, 1, 22]
+        s_brd = mx.array(sin_np[:seq_len, None, :])
+
+        a_rope_new = a_rope * c_brd - b_rope * s_brd
+        b_rope_new = a_rope * s_brd + b_rope * c_brd
+
+        a_new = mx.concatenate([a_rope_new, a_pass], axis=2)
+        b_new = mx.concatenate([b_rope_new, b_pass], axis=2)
+
+        x_i_out = mx.stack([a_new, b_new], axis=-1).reshape(seq_len, n, d)
+
+        if seq_len < L:
+            x_i_out = mx.concatenate([x_i_out, x[i, seq_len:]], axis=0)
+
+        output.append(x_i_out)
+
+    return mx.stack(output)
+
+
+def mlx_rope_apply(x: "mx.array", grid_sizes: "mx.array",
+                    freqs: tuple["mx.array", "mx.array"]) -> "mx.array":
+    """Dispatch to mlx_rope_apply_3d or mlx_rope_apply_1d."""
+    ndim = grid_sizes.shape[-1]
+    if ndim == 3:
+        return mlx_rope_apply_3d(x, grid_sizes, freqs)
+    else:
+        return mlx_rope_apply_1d(x, grid_sizes, freqs)
+
+
 # ── self-test / cross-check ──────────────────────────────────────────────────
 
 def _check_band_split():

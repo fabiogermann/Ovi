@@ -641,29 +641,264 @@ class WanModel(nn.Module):
 
 
 # ════════════════════════════════════════════════════════════════════════════
-#  WanAttentionBlock (SCAFFOLD — to be implemented in later tasks)
+#  WanAttentionBlock — self-attn, cross-attn, FFN, modulation (§2.2)
 # ════════════════════════════════════════════════════════════════════════════
 
-class WanAttentionBlock(nn.Module):
-    """One per-tower transformer block (self-attn + cross-attn + FFN, modulated).
+class WanSelfAttention(nn.Module):
+    """Self-attention with QK RMSNorm and RoPE for a single DiT block.
 
-    Order per layer (brief §2.2):
-      1. ModulationAdd splits e into 6 chunks (forced bf16).
-      2. Self-attn: norm1 → affine-modulate → QKV → RMSNorm(q,k) → RoPE(q,k)
-         → SDPA → out proj `o`; residual gated by e[2].
-      3. Cross-attn (in fusion mode this is the fusion cross-attn, see fusion.py)
-         → residual.
-      4. FFN: norm2 → affine-modulate → Linear→GELU(tanh)→Linear; gated by e[5].
+    PT: model.py L198-265.  Drops flash_attn and sequence-parallel paths;
+    routes through ``mlx_ovi.attention.sdpa_attention`` instead.
 
-    SCAFFOLD ONLY — to be implemented in a later task (p1-3b or similar).
+    Args:
+        dim: feature dimension (3072).
+        num_heads: number of attention heads (24).
+        qk_norm: if True, apply WanRMSNorm to q/k before reshaping.
+        eps: norm epsilon (1e-6).
     """
 
-    def __init__(self, dim: int = 3072, ffn_dim: int = 14336, num_heads: int = 24,
+    def __init__(self, dim: int, num_heads: int,
+                 qk_norm: bool = True, eps: float = 1e-6):
+        super().__init__()
+        assert dim % num_heads == 0
+        self.dim = dim
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.qk_norm = qk_norm
+        self.eps = eps
+
+        self.q = nn.Linear(dim, dim)
+        self.k = nn.Linear(dim, dim)
+        self.v = nn.Linear(dim, dim)
+        self.o = nn.Linear(dim, dim)
+
+        self.norm_q = WanRMSNorm(dim, eps=eps) if qk_norm else nn.Identity()
+        self.norm_k = WanRMSNorm(dim, eps=eps) if qk_norm else nn.Identity()
+
+    def _qkv_fn(self, x: mx.array) -> tuple[mx.array, mx.array, mx.array]:
+        """Project x → q, k, v and reshape to [B, L, num_heads, head_dim]."""
+        B, L, _ = x.shape[:3]
+        n, d = self.num_heads, self.head_dim
+
+        q = self.norm_q(self.q(x))   # [B, L, dim]
+        q = q.reshape(B, L, n, d)
+        k = self.norm_k(self.k(x))   # [B, L, dim]
+        k = k.reshape(B, L, n, d)
+        v = self.v(x)                 # [B, L, dim]
+        v = v.reshape(B, L, n, d)
+        return q, k, v
+
+    def __call__(self, x: mx.array, seq_lens: mx.array,
+                 grid_sizes: mx.array,
+                 freqs: tuple[mx.array, mx.array]) -> mx.array:
+        """Self-attention with RoPE via SDPA.
+
+        Args:
+            x: [B, L, dim] hidden states (already modulated).
+            seq_lens: [B] int — actual sequence lengths per sample.
+            grid_sizes: [B, 3] (video) or [B, 1] (audio).
+            freqs: (cos, sin) mx arrays for RoPE.
+
+        Returns:
+            [B, L, dim] attention output.
+        """
+        from .rope import mlx_rope_apply
+
+        q, k, v = self._qkv_fn(x)
+
+        # Apply RoPE (q, k in fp32 for rotation precision)
+        q = mlx_rope_apply(q.astype(mx.float32), grid_sizes, freqs)
+        k = mlx_rope_apply(k.astype(mx.float32), grid_sizes, freqs)
+
+        # SDPA (replaces flash_attention)
+        from .attention import sdpa_attention
+        out = sdpa_attention(q=q, k=k, v=v, k_lens=seq_lens)
+
+        # Flatten heads and output projection
+        out = out.reshape(out.shape[0], out.shape[1], -1)  # [B, L, dim]
+        out = self.o(out)
+        return out
+
+
+class WanT2VCrossAttention(nn.Module):
+    """Text-to-video cross-attention (q from latent, k/v from text context).
+
+    PT: model.py L268-294.  No RoPE — the text context is not positional.
+
+    Args:
+        dim: feature dimension (3072).
+        num_heads: number of attention heads (24).
+        qk_norm: if True, apply WanRMSNorm to q/k.
+        eps: norm epsilon (1e-6).
+    """
+
+    def __init__(self, dim: int, num_heads: int,
+                 qk_norm: bool = True, eps: float = 1e-6):
+        super().__init__()
+        assert dim % num_heads == 0
+        self.dim = dim
+        self.num_heads = num_heads
+        self.head_dim = dim // num_heads
+        self.qk_norm = qk_norm
+        self.eps = eps
+
+        self.q = nn.Linear(dim, dim)
+        self.k = nn.Linear(dim, dim)
+        self.v = nn.Linear(dim, dim)
+        self.o = nn.Linear(dim, dim)
+
+        self.norm_q = WanRMSNorm(dim, eps=eps) if qk_norm else nn.Identity()
+        self.norm_k = WanRMSNorm(dim, eps=eps) if qk_norm else nn.Identity()
+
+    def _qkv_fn(self, x: mx.array,
+                context: mx.array) -> tuple[mx.array, mx.array, mx.array]:
+        """q from x, k/v from context."""
+        B, Lq, _ = x.shape[:3]
+        Lk = context.shape[1]
+        n, d = self.num_heads, self.head_dim
+
+        q = self.norm_q(self.q(x))
+        q = q.reshape(B, Lq, n, d)
+        k = self.norm_k(self.k(context))
+        k = k.reshape(B, Lk, n, d)
+        v = self.v(context)
+        v = v.reshape(B, Lk, n, d)
+        return q, k, v
+
+    def __call__(self, x: mx.array, context: mx.array,
+                 context_lens: mx.array) -> mx.array:
+        """Cross-attention via SDPA.
+
+        Args:
+            x: [B, Lq, dim] query source (latent).
+            context: [B, Lk, dim] key/value source (text context).
+            context_lens: [B] int — actual context lengths.
+
+        Returns:
+            [B, Lq, dim] attention output.
+        """
+        from .attention import sdpa_attention
+
+        q, k, v = self._qkv_fn(x, context)
+        out = sdpa_attention(q=q, k=k, v=v, k_lens=context_lens)
+        out = out.reshape(out.shape[0], out.shape[1], -1)
+        out = self.o(out)
+        return out
+
+
+class WanAttentionBlock(nn.Module):
+    """One per-tower transformer block (self-attn + cross-attn + FFN, AdaLN).
+
+    Order per layer (brief §2.2, PT model.py L376-471):
+
+      1. ``ModulationAdd`` splits the 6-channel timestep embed *e* into
+         6 modulation chunks (forced bf16).
+      2. **Self-attn**: norm1 → AdaLN (shift=e[0], scale=e[1])
+         → QKV → RMSNorm(q,k) → RoPE(q,k) → SDPA → o.
+         Residual gated by ``e[2]``.
+      3. **Cross-attn**: norm3 → T2V cross-attn (q from latent, k/v from
+         context) → residual.
+      4. **FFN**: norm2 → AdaLN (shift=e[3], scale=e[4])
+         → Linear → GELU-tanh → Linear.
+         Residual gated by ``e[5]``.
+
+    Args:
+        dim:              feature dimension (3072).
+        ffn_dim:          FFN hidden dimension (14336).
+        num_heads:        attention heads (24).
+        qk_norm:          enable QK RMSNorm (True).
+        cross_attn_norm:  enable cross-attn pre-norm (True).
+        eps:              norm epsilon (1e-6).
+    """
+
+    def __init__(self, dim: int = 3072, ffn_dim: int = 14336,
+                 num_heads: int = 24,
                  qk_norm: bool = True, cross_attn_norm: bool = True,
                  eps: float = 1e-6):
         super().__init__()
-        # TODO: implement full block
-        raise NotImplementedError("WanAttentionBlock: see brief §2.2")
+        self.dim = dim
+        self.num_heads = num_heads
+        self.cross_attn_norm = cross_attn_norm
 
-    def __call__(self, x, e, grid_sizes, freqs, context):
-        raise NotImplementedError("WanAttentionBlock.__call__: see brief §2.2")
+        # Norms
+        self.norm1 = WanLayerNorm(dim, eps)
+        self.norm2 = WanLayerNorm(dim, eps)
+        self.norm3 = WanLayerNorm(
+            dim, eps,
+            elementwise_affine=True) if cross_attn_norm else nn.Identity()
+
+        # Sub-modules
+        self.self_attn = WanSelfAttention(dim, num_heads, qk_norm, eps)
+        self.cross_attn = WanT2VCrossAttention(dim, num_heads, qk_norm, eps)
+
+        # FFN: Linear → GELU(tanh) → Linear
+        self.ffn = nn.Sequential(
+            nn.Linear(dim, ffn_dim),
+            lambda x: gelu_tanh(x),
+            nn.Linear(ffn_dim, dim),
+        )
+
+        # 6-way AdaLN modulation
+        self.modulation = ModulationAdd(dim, 6)
+
+    def __call__(
+        self,
+        x: mx.array,
+        e: mx.array,
+        seq_lens: mx.array,
+        grid_sizes: mx.array,
+        freqs: tuple[mx.array, mx.array],
+        context: mx.array,
+        context_lens: mx.array,
+    ) -> mx.array:
+        """Forward pass matching PT ``WanAttentionBlock.forward`` exactly.
+
+        Args:
+            x:             hidden states, shape [B, L, dim].
+            e:             timestep embedding, shape [B, L, 6, dim] in bf16.
+            seq_lens:      [B] int — actual sequence lengths.
+            grid_sizes:    [B, 3] (video) or [B, 1] (audio).
+            freqs:         (cos, sin) mx arrays for RoPE.
+            context:       text conditioning, shape [B, text_len, dim].
+            context_lens:  [B] int — actual context lengths.
+
+        Returns:
+            Updated hidden states, shape [B, L, dim].
+        """
+        assert len(e.shape) == 4 and e.shape[2] == 6, \
+            f"e must be [B, L, 6, dim], got {e.shape}"
+
+        # ── Modulation: ModulationAdd + chunk into 6 ──
+        e_mod = self.modulation(e)  # [B, L, 6, dim], bf16
+        # Split along dim 2 into 6 tensors [B, L, 1, dim] each, then squeeze
+        e0 = e_mod[:, :, 0:1, :]   # [B, L, 1, dim]
+        e1 = e_mod[:, :, 1:2, :]
+        e2 = e_mod[:, :, 2:3, :]
+        e3 = e_mod[:, :, 3:4, :]
+        e4 = e_mod[:, :, 4:5, :]
+        e5 = e_mod[:, :, 5:6, :]
+
+        # ── Self-attention ──
+        # norm1(x) in bf16, AdaLN: * (1 + e1) + e0
+        y = self.self_attn(
+            self.norm1(x).astype(mx.bfloat16) * (1.0 + e1.squeeze(2)) + e0.squeeze(2),
+            seq_lens, grid_sizes, freqs,
+        )
+        # Residual gate: x += y * e2.squeeze(2)  (bf16 multiply)
+        x = x + y * e2.squeeze(2).astype(x.dtype)
+
+        # ── Cross-attention ──
+        x = x + self.cross_attn(
+            self.norm3(x) if self.cross_attn_norm else x,
+            context, context_lens,
+        )
+
+        # ── FFN ──
+        # norm2(x) in bf16, AdaLN: * (1 + e4) + e3
+        y_ffn = self.ffn(
+            self.norm2(x).astype(mx.bfloat16) * (1.0 + e4.squeeze(2)) + e3.squeeze(2)
+        )
+        # Residual gate: x += y_ffn * e5.squeeze(2)
+        x = x + y_ffn * e5.squeeze(2).astype(x.dtype)
+
+        return x

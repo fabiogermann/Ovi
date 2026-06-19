@@ -896,6 +896,325 @@ def _fmt_size(path: str) -> str:
         size /= 1024.0
     return f"{size:.1f} TB"
 
+# ── Tier 1: Head + unpatchify (Gate 1c) ──────────────────────────────────────
+
+def dump_head_unpatchify(out_path: str, seed: int = 0) -> dict[str, np.ndarray]:
+    """Dump PT Head forward + unpatchify outputs (Gate 1c).
+
+    Creates a PT Head with fixed random weights, runs forward on random
+    seeded inputs, then unpatchifies the video output. Saves weights,
+    inputs, intermediates, and unpatchified results for MLX parity comparison.
+    No checkpoint needed — uses random weights for component-level shape/API
+    validation.
+
+    Naming follows the established convention:
+      head/weights/norm_weight          — (none, elementwise_affine=False)
+      head/weights/head_weight          — [out_dim, dim]
+      head/weights/head_bias            — [out_dim]
+      head/weights/modulation           — [1, 2, dim]
+      head/input/x                      — [B, L, dim] hidden states
+      head/input/e                      — [B, L, dim] time embedding (bf16)
+      head/output/projected             — [B, L, out_prod] after Head.forward
+      head/output/unpatchified_0        — [C_out, F*pt, H*ph, W*pw] per-sample
+      head/meta/out_dim                 — out_dim
+      head/meta/patch_size              — patch_size tuple encoded as [pt,ph,pw]
+    """
+    import torch  # noqa: F811
+    from ovi.modules.model import Head as PTHead
+
+    rng = np.random.RandomState(seed)
+    _torch_seed(seed)
+    device = _torch_device()
+
+    dim = VIDEO_DIM          # 3072
+    out_dim = VIDEO_OUT_DIM  # 48
+    patch_size = VIDEO_PATCH_SIZE  # (1, 2, 2)
+    out_prod = int(math.prod(patch_size) * out_dim)  # 192
+
+    # Build PT Head with fixed random weights
+    head = PTHead(dim, out_dim, patch_size).to(device)
+    head.eval()
+
+    # Override weights with numpy-seeded values (deterministic, reproducible)
+    # head.norm: WanLayerNorm(dim, eps) — elementwise_affine=False, no params
+    # head.head: nn.Linear(dim, out_dim)
+    head.head.weight.data = torch.from_numpy(
+        rng.randn(out_prod, dim).astype(np.float32)
+    ).to(device)
+    head.head.bias.data = torch.from_numpy(
+        rng.randn(out_prod).astype(np.float32)
+    ).to(device)
+    # head.modulation: [1, 2, dim]
+    head.modulation.data = torch.from_numpy(
+        rng.randn(1, 2, dim).astype(np.float32)
+    ).to(device)
+
+    # Generate inputs
+    B = 2
+    # Use a small grid: F=2, H=4, W=4 → 32 seq tokens per sample
+    f_vals, h_vals, w_vals = 2, 4, 4
+    seq_len_per = f_vals * h_vals * w_vals  # 32
+    seq_len = seq_len_per * 2  # sum for padding test
+    # Use max seq_len = sum of both so we can test padding behavior
+    total_seq_len = seq_len_per * B  # 64
+    # Add a few padding tokens to test padding handling
+    pad_len = 8
+    max_seq_len = total_seq_len + pad_len  # 72
+
+    x_input = torch.from_numpy(
+        rng.randn(B, max_seq_len, dim).astype(np.float32)
+    ).to(device)
+    e_input = torch.from_numpy(
+        rng.randn(B, max_seq_len, dim).astype(np.float32)
+    ).to(device).bfloat16()
+
+    # grid_sizes for video: [B, 3] — (F, H_patches, W_patches)
+    grid_sizes = torch.tensor([
+        [f_vals, h_vals, w_vals],
+        [f_vals, h_vals, w_vals],
+    ], dtype=torch.long, device=device)
+
+    with torch.no_grad():
+        projected = head(x_input, e_input)  # [B, L, out_prod]
+        # unpatchify: needs list of tensors
+        x_list = [projected[i] for i in range(B)]
+        unpatchified = _pt_unpatchify(x_list, grid_sizes, out_dim, patch_size)
+
+    results = {
+        "seed": np.array(seed, dtype=np.int64),
+        # Weights
+        "head/weights/head_weight": head.head.weight.data.cpu().numpy().astype(np.float32),
+        "head/weights/head_bias": head.head.bias.data.cpu().numpy().astype(np.float32),
+        "head/weights/modulation": head.modulation.data.cpu().numpy().astype(np.float32),
+        # Inputs
+        "head/input/x": x_input.cpu().numpy().astype(np.float32),
+        "head/input/e": e_input.float().cpu().numpy(),
+        "head/input/grid_sizes": grid_sizes.cpu().numpy(),
+        # Outputs
+        "head/output/projected": projected.cpu().numpy().astype(np.float32),
+    }
+
+    # Save each unpatchified sample
+    for i, u in enumerate(unpatchified):
+        results[f"head/output/unpatchified_{i}"] = u.cpu().numpy().astype(np.float32)
+
+    # Metadata
+    results["head/meta/out_dim"] = np.array(out_dim, dtype=np.int32)
+    results["head/meta/dim"] = np.array(dim, dtype=np.int32)
+    results["head/meta/out_prod"] = np.array(out_prod, dtype=np.int32)
+    results["head/meta/patch_size"] = np.array(patch_size, dtype=np.int32)
+    results["head/meta/seq_len_per"] = np.array(seq_len_per, dtype=np.int32)
+    results["head/meta/total_seq_len"] = np.array(total_seq_len, dtype=np.int32)
+    results["head/meta/pad_len"] = np.array(pad_len, dtype=np.int32)
+    results["meta/tier"] = np.array(1, dtype=np.int32)
+    results["meta/source"] = np.bytes_("pt_oracle.py / PyTorch Head + unpatchify")
+
+    if out_path:
+        np.savez_compressed(out_path, **results)
+        _log(f"Saved {len(results)} arrays to {out_path} "
+             f"(compressed, {_fmt_size(out_path)})")
+
+    return results
+
+
+def _pt_unpatchify(x_list, grid_sizes, out_dim, patch_size):
+    """Pure-PyTorch unpatchify matching model.py:880-905 exactly."""
+    import torch  # noqa: F811
+    c = out_dim
+    out = []
+    for u, v in zip(x_list, grid_sizes.tolist()):
+        u = u[:math.prod(v)].view(*v, *patch_size, c)
+        u = torch.einsum('fhwpqrc->cfphqwr', u)
+        u = u.reshape(c, *[i * j for i, j in zip(v, patch_size)])
+        out.append(u)
+    return out
+
+
+# ── Phase 2: Text embedding (T5 encoder + DiT text_embedding) ────────────────
+
+# Known good test prompts for validation (diverse styles, lengths)
+_TEST_PROMPTS = [
+    "A beautiful sunset over the ocean with waves gently crashing on the shore.",
+    "A cat playing with a ball of yarn in a sunlit room.",
+    "Rocket launch at Cape Canaveral with massive smoke clouds and flames.",
+    "A chef preparing a gourmet meal in a professional kitchen, chopping vegetables with precision.",
+    "Underwater footage of a coral reef teeming with colorful fish and sea turtles.",
+    "Close-up of rain drops falling on a window pane, city lights blurred in the background.",
+    "A majestic eagle soaring through a mountain valley at golden hour.",
+]
+
+
+def dump_text_embedding(
+    out_path: str,
+    seed: int = 0,
+    t5_ckpt: str | None = None,
+    tokenizer_path: str | None = None,
+    dit_ckpt: str | None = None,
+    prompts: list[str] | None = None,
+) -> dict[str, np.ndarray]:
+    """Phase 2 oracle: precompute umT5-xxl embeddings + DiT text_embedding.
+
+    Loads the umT5-xxl encoder, tokenizes test prompts, pads to text_len=512,
+    runs the encoder to produce text context [B, 512, 4096]. If the DiT
+    checkpoint (model.safetensors) is available, also runs the DiT
+    text_embedding (Linear→GELU(tanh)→Linear) to produce [B, 512, 3072].
+
+    Saves:
+      text_embed/token_ids       — [B, 512] int32 token IDs
+      text_embed/t5_output       — [B, 512, 4096] T5 encoder output (bf16→fp32)
+      text_embed/attention_mask  — [B, 512] bool mask
+      text_embed/prompts         — raw prompt strings (np.bytes_ array)
+      text_embed/text_embedding  — [B, 512, 3072] after DiT text_embedding (only if dit_ckpt)
+      text_embed/meta/*          — shapes, dtypes, config
+
+    Naming: keys use '/' as namespace separator matching the existing convention.
+    """
+    import torch
+
+    _torch_seed(seed)
+    device = "cpu"
+
+    if prompts is None:
+        prompts = _TEST_PROMPTS
+
+    # Default paths
+    if t5_ckpt is None:
+        t5_ckpt = "/workspace/ovi-mlx/ckpts/Wan2.2-TI2V-5B/models_t5_umt5-xxl-enc-bf16.pth"
+    if tokenizer_path is None:
+        tokenizer_path = "/workspace/ovi-mlx/ckpts/Wan2.2-TI2V-5B/google/umt5-xxl"
+
+    # ── 1. Load T5 encoder ──────────────────────────────────────────────
+
+    # Ensure workspace is on sys.path so we can import ovi.*
+    _ws = os.environ.get("HERMES_KANBAN_WORKSPACE", "/workspace/ovi-mlx")
+    if _ws not in sys.path:
+        sys.path.insert(0, _ws)
+
+    # Monkey-patch torch.cuda for CPU-only import (T5EncoderModel default arg triggers it)
+    _real_cuda_device = getattr(torch.cuda, "current_device", None)
+    def _cpu_device():
+        return 0
+    torch.cuda.current_device = _cpu_device
+
+    from ovi.modules.t5 import T5EncoderModel
+
+    if _real_cuda_device is not None:
+        torch.cuda.current_device = _real_cuda_device
+
+    _log(f"Loading umT5-xxl encoder via T5EncoderModel wrapper (meta device) ...")
+    # Use meta device to avoid allocating real memory for initial random weights
+    with torch.device('meta'):
+        t5_model = T5EncoderModel(
+            text_len=TEXT_LEN,
+            dtype=torch.bfloat16,
+            device="cpu",
+            checkpoint_path=None,  # load manually to avoid double allocation
+            tokenizer_path=tokenizer_path,
+            cpu_offload=True,
+        )
+    encoder = t5_model.model
+    tokenizer = t5_model.tokenizer
+
+    # Load weights (allocate real memory only now)
+    _log(f"Loading T5 weights from {t5_ckpt} ...")
+    state = torch.load(t5_ckpt, map_location="cpu", mmap=True)
+    encoder.load_state_dict(state, strict=True, assign=True)
+    del state
+    encoder = encoder.to(dtype=torch.bfloat16)
+    _log("T5 encoder loaded and frozen.")
+
+    # ── 2. Tokenize ──────────────────────────────────────────────────────
+
+    # Tokenize with the T5EncoderModel's tokenizer (auto-pads to text_len=512)
+    _log(f"Tokenizing {len(prompts)} prompts ...")
+    ids, mask = tokenizer(
+        prompts, return_mask=True, add_special_tokens=True)
+    token_ids = ids.to(device)          # [B, 512]
+    attention_mask = mask.to(device)     # [B, 512]
+
+    B = len(prompts)
+    _log(f"Tokenized {B} prompts → {token_ids.shape} (text_len={TEXT_LEN})")
+
+    # ── 3. Run encoder ──────────────────────────────────────────────────
+    _log(f"Running T5 encoder on {B} prompts ...")
+    with torch.no_grad():
+        # encoder expects mask (1=valid, 0=pad)
+        t5_output = encoder(token_ids, mask=attention_mask)  # [B, 512, 4096]
+    _log(f"T5 output shape: {t5_output.shape}, dtype: {t5_output.dtype}")
+
+    results: dict[str, np.ndarray] = {
+        "seed": np.array(seed, dtype=np.int64),
+        "text_embed/token_ids": token_ids.cpu().numpy().astype(np.int32),
+        "text_embed/attention_mask": attention_mask.cpu().numpy().astype(bool),
+        "text_embed/t5_output": t5_output.cpu().numpy().astype(np.float32),
+        "text_embed/prompts": np.array([p.encode("utf-8") for p in prompts], dtype=object),
+        "text_embed/meta/text_len": np.array(TEXT_LEN, dtype=np.int32),
+        "text_embed/meta/t5_dim": np.array(4096, dtype=np.int32),
+        "text_embed/meta/num_prompts": np.array(B, dtype=np.int32),
+        "text_embed/meta/t5_dtype": np.bytes_(str(t5_output.dtype)),
+        "meta/tier": np.array(2, dtype=np.int32),
+        "meta/source": np.bytes_("pt_oracle.py / umT5-xxl encoder"),
+    }
+
+    # ── 4. DiT text_embedding (if available) ────────────────────────────
+    if dit_ckpt and os.path.exists(dit_ckpt):
+        _log(f"Loading DiT text_embedding weights from {dit_ckpt} ...")
+        import safetensors.torch
+        dit_state = safetensors.torch.load_file(dit_ckpt, device="cpu")
+
+        # Build a minimal text_embedding module matching ovi/modules/model.py:627-629
+        dit_text_embed = torch.nn.Sequential(
+            torch.nn.Linear(4096, 3072, bias=True),    # text_embedding.0
+            torch.nn.GELU(approximate="tanh"),          # GELU(tanh)
+            torch.nn.Linear(3072, 3072, bias=True),     # text_embedding.2
+        )
+
+        # Load video_model.text_embedding weights (video and audio share identical text_embedding)
+        tex_weights: dict[str, torch.Tensor] = {}
+        for prefix in ("video_model.", "audio_model."):
+            for layer in (0, 2):
+                for ptype in ("weight", "bias"):
+                    key_src = f"{prefix}text_embedding.{layer}.{ptype}"
+                    key_dst = f"{layer}.{ptype}"
+                    if key_src in dit_state and key_dst not in tex_weights:
+                        tex_weights[key_dst] = dit_state[key_src]
+                        break  # one source is enough
+                else:
+                    continue
+                break
+
+        if tex_weights:
+            dit_text_embed.load_state_dict(tex_weights, strict=False)
+            _log(f"Loaded text_embedding weights: {list(tex_weights.keys())}")
+        else:
+            _log("WARNING: text_embedding weights not found in DiT checkpoint — "
+                 "using random weights (shapes only).")
+
+        dit_text_embed = dit_text_embed.to(device).eval()
+
+        _log("Running DiT text_embedding on T5 output ...")
+        with torch.no_grad():
+            # text_embedding expects fp32 or bf16
+            tex_out = dit_text_embed(t5_output.float())  # [B, 512, 3072]
+        _log(f"DiT text_embedding output shape: {tex_out.shape}, dtype: {tex_out.dtype}")
+
+        results["text_embed/text_embedding"] = tex_out.cpu().numpy().astype(np.float32)
+        results["text_embed/meta/dit_dim"] = np.array(3072, dtype=np.int32)
+        results["text_embed/meta/has_dit_embedding"] = np.array(True, dtype=bool)
+    else:
+        _log("DiT checkpoint not provided or not found — skipping text_embedding layer. "
+             "The t5_output alone is the cached umT5 embedding (dim=4096).")
+        results["text_embed/meta/dit_dim"] = np.array(3072, dtype=np.int32)
+        results["text_embed/meta/has_dit_embedding"] = np.array(False, dtype=bool)
+
+    # ── 5. Save ─────────────────────────────────────────────────────────
+    if out_path:
+        np.savez_compressed(out_path, **results)
+        _log(f"Saved {len(results)} arrays to {out_path} "
+             f"(compressed, {_fmt_size(out_path)})")
+
+    return results
+
 
 # ── CLI ──────────────────────────────────────────────────────────────────────
 
@@ -945,6 +1264,15 @@ def main(argv: list[str] | None = None) -> int:
     _add_common(p_e2e)
     p_e2e.add_argument("--ckpt-path", help="Path to model.safetensors")
 
+    # Phase 2: text embedding
+    p_text = sub.add_parser("text_embedding", help="Precompute umT5 embeddings + DiT text_embedding (Phase 2)")
+    _add_common(p_text)
+    p_text.add_argument("--t5-ckpt", help="Path to models_t5_umt5-xxl-enc-bf16.pth")
+    p_text.add_argument("--tokenizer-path", help="Path to umT5 tokenizer directory")
+    p_text.add_argument("--dit-ckpt", help="Path to model.safetensors (for DiT text_embedding layer)")
+    p_text.add_argument("--prompt", action="append", dest="prompts",
+                        help="Prompt to encode (repeatable; defaults to built-in test prompts)")
+
     # All gates
     p_all = sub.add_parser("all", help="Dump all available tiers")
     p_all.add_argument("--out-dir", required=True, help="Output directory for .npz files")
@@ -982,6 +1310,14 @@ def main(argv: list[str] | None = None) -> int:
                                      args.num_layers, args.num_steps)
         elif args.command == "e2e":
             dump_e2e(args.out_path, args.seed, args.ckpt_path)
+        elif args.command == "text_embedding":
+            dump_text_embedding(
+                args.out_path, args.seed,
+                t5_ckpt=getattr(args, "t5_ckpt", None),
+                tokenizer_path=getattr(args, "tokenizer_path", None),
+                dit_ckpt=getattr(args, "dit_ckpt", None),
+                prompts=getattr(args, "prompts", None),
+            )
         elif args.command == "all":
             out_dir = args.out_dir
             os.makedirs(out_dir, exist_ok=True)
