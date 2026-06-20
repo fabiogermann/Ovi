@@ -10,3 +10,8 @@ Multiple distributions found for package optimum. Picked distribution: optimum
   Audio tower loaded: 5,527,581,716 params (11.1 GB bf16)
   Total towers: 21.1 GB bf16
 [4/5] Running forward passes...
+/workspace/ovi-mlx/.venv/lib/python3.13/site-packages/torch/amp/autocast_mode.py:266: UserWarning: User provided device_type of 'cuda', but CUDA is not available. Disabling
+  warnings.warn(
+/workspace/Ovi/ovi/modules/attention.py:283: UserWarning: Padding mask is disabled when using scaled_dot_product_attention. It can have a significant impact on performance.
+  warnings.warn(
+  Audio output: [157, 20]
