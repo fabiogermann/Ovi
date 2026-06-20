@@ -88,4 +88,13 @@ def __getattr__(name: str):
         from .vae_decode import Decoder1D; return Decoder1D
     if name == "wrapped_decode":
         from .vae_decode import wrapped_decode; return wrapped_decode
+    # Schedulers (Phase 5)
+    if name == "FlowUniPCMultistepScheduler":
+        from .scheduler import FlowUniPCMultistepScheduler; return FlowUniPCMultistepScheduler
+    if name == "FlowMatchEulerDiscreteScheduler":
+        from .scheduler import FlowMatchEulerDiscreteScheduler; return FlowMatchEulerDiscreteScheduler
+    if name == "get_sampling_sigmas":
+        from .scheduler import get_sampling_sigmas; return get_sampling_sigmas
+    if name == "time_shift":
+        from .scheduler import time_shift; return time_shift
     raise AttributeError(f"module 'mlx_ovi' has no attribute {name!r}")
