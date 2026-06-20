@@ -202,11 +202,12 @@ def test_euler_multi_step():
         manual_sample = result
 
     # After all steps, latent = initial + sum(dt_i) * model_output
-    # dt_i = sigma_{i+1} - sigma_i, sum(dt_i) = sigma_final - sigma_0 = 0 - 0.999 = -0.999
-    # So final = 0 + (-0.999) * 1 = -0.999 (approx)
+    # dt_i = sigma_{i+1} - sigma_i; sum is sigma_terminal - sigma_0.
+    # After p5-2 fix, sigma_0 = 1.0 (Euler training timesteps start at N),
+    # sigma_terminal = 0.0 → sum = -1.0.
     assert np.all(manual_sample < 0), "Final sample should be negative"
-    assert np.allclose(manual_sample, -0.999, rtol=1e-3), (
-        f"Expected ~-0.999, got {manual_sample}"
+    assert np.allclose(manual_sample, -1.0, rtol=1e-3, atol=1e-3), (
+        f"Expected ~-1.0, got {manual_sample}"
     )
 
 
@@ -252,17 +253,28 @@ def test_unipc_init_bad_solver_type():
 
 
 def test_unipc_set_timesteps():
-    """UniPC set_timesteps produces same sigmas as Euler."""
-    e = FlowMatchEulerDiscreteScheduler(num_train_timesteps=1000, shift=1.0)
-    u = FlowUniPCMultistepScheduler(num_train_timesteps=1000, shift=1.0)
+    """UniPC set_timesteps yields a valid PT-matching schedule.
 
-    e.set_timesteps(num_inference_steps=10, shift=5.0)
+    NOTE: UniPC and Euler do NOT share an identical sigma schedule in PT —
+    UniPC uses ``linspace(sigma_max, sigma_min, N+1)[:-1]`` then applies shift,
+    while Euler uses ``linspace(_sigma_to_t(sigma_max), _sigma_to_t(sigma_min), N)/N``
+    then re-applies shift. An earlier MLX port had a buggy Euler that
+    coincidentally matched UniPC; that's no longer true after the p5-2 fix.
+    """
+    u = FlowUniPCMultistepScheduler(num_train_timesteps=1000, shift=1.0)
     u.set_timesteps(num_inference_steps=10, shift=5.0)
 
-    np.testing.assert_allclose(e.sigmas, u.sigmas, rtol=1e-5)
-    np.testing.assert_allclose(e.timesteps, u.timesteps, rtol=1e-5)
+    # Internal-consistency checks (set_timesteps must produce valid state)
     assert u.num_inference_steps == 10
     assert len(u.model_outputs) == 2  # solver_order=2
+    assert u.sigmas is not None and len(u.sigmas) == 11  # n+1 with terminal 0
+    assert u.sigmas[-1] == 0.0
+    # First sigma after shift=5 must be very close to 1 (since linspace starts
+    # at sigma_max=1-1/N, then shift maps that to 5*(1-1/N)/(1+4*(1-1/N))).
+    assert 0.99 <= float(u.sigmas[0]) <= 1.0
+    # Monotonically decreasing
+    s = np.asarray(u.sigmas)
+    assert np.all(np.diff(s) <= 0)
 
 
 def test_unipc_set_timesteps_override_shift():

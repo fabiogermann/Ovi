@@ -1,0 +1,202 @@
+{
+  "UniPC primary (validation config)": [
+    {
+      "name": "UniPC sigmas (50 steps, shift=5)",
+      "ok": true,
+      "notes": [],
+      "mlx_shape": [
+        51
+      ],
+      "pt_shape": [
+        51
+      ],
+      "mlx_dtype": "float32",
+      "pt_dtype": "float32",
+      "max_abs_err": 5.960464477539063e-08,
+      "mean_abs_err": 2.0014304740756164e-08
+    },
+    {
+      "name": "UniPC timesteps (50 steps, shift=5)",
+      "ok": true,
+      "notes": [
+        "dtype mismatch (informational): mlx=float32 pt=int64"
+      ],
+      "mlx_shape": [
+        50
+      ],
+      "pt_shape": [
+        50
+      ],
+      "mlx_dtype": "float32",
+      "pt_dtype": "int64",
+      "max_abs_err": 0.95147705078125,
+      "mean_abs_err": 0.4958251953125
+    },
+    {
+      "name": "UniPC sigma_min (50 steps, shift=5)",
+      "ok": true,
+      "notes": [],
+      "mlx_shape": [],
+      "pt_shape": [],
+      "mlx_dtype": "float32",
+      "pt_dtype": "float32",
+      "max_abs_err": 0.0,
+      "mean_abs_err": 0.0
+    },
+    {
+      "name": "UniPC sigma_max (50 steps, shift=5)",
+      "ok": true,
+      "notes": [],
+      "mlx_shape": [],
+      "pt_shape": [],
+      "mlx_dtype": "float32",
+      "pt_dtype": "float32",
+      "max_abs_err": 0.0,
+      "mean_abs_err": 0.0
+    }
+  ],
+  "UniPC parity (4-step)": [
+    {
+      "name": "UniPC sigmas (4 steps, shift=5)",
+      "ok": true,
+      "notes": [],
+      "mlx_shape": [
+        5
+      ],
+      "pt_shape": [
+        5
+      ],
+      "mlx_dtype": "float32",
+      "pt_dtype": "float32",
+      "max_abs_err": 5.960464477539063e-08,
+      "mean_abs_err": 3.5762786865234374e-08
+    },
+    {
+      "name": "UniPC timesteps (4 steps, shift=5)",
+      "ok": true,
+      "notes": [
+        "dtype mismatch (informational): mlx=float32 pt=int64"
+      ],
+      "mlx_shape": [
+        4
+      ],
+      "pt_shape": [
+        4
+      ],
+      "mlx_dtype": "float32",
+      "pt_dtype": "int64",
+      "max_abs_err": 0.7998046875,
+      "mean_abs_err": 0.45196533203125
+    }
+  ],
+  "FlowMatch Euler": [
+    {
+      "name": "Euler sigmas (50 steps, shift=5)",
+      "ok": true,
+      "notes": [],
+      "mlx_shape": [
+        51
+      ],
+      "pt_shape": [
+        51
+      ],
+      "mlx_dtype": "float32",
+      "pt_dtype": "float32",
+      "max_abs_err": 1.1920928955078125e-07,
+      "mean_abs_err": 2.940057539472393e-08
+    },
+    {
+      "name": "Euler timesteps (50 steps, shift=5)",
+      "ok": true,
+      "notes": [],
+      "mlx_shape": [
+        50
+      ],
+      "pt_shape": [
+        50
+      ],
+      "mlx_dtype": "float32",
+      "pt_dtype": "float32",
+      "max_abs_err": 0.0001220703125,
+      "mean_abs_err": 3.070831298828125e-05
+    }
+  ],
+  "UniPC shift=1 (linear)": [
+    {
+      "name": "UniPC shift=1 sigmas",
+      "ok": true,
+      "notes": [],
+      "mlx_shape": [
+        51
+      ],
+      "pt_shape": [
+        51
+      ],
+      "mlx_dtype": "float32",
+      "pt_dtype": "float32",
+      "max_abs_err": 0.0,
+      "mean_abs_err": 0.0
+    },
+    {
+      "name": "UniPC shift=1 timesteps",
+      "ok": true,
+      "notes": [
+        "dtype mismatch (informational): mlx=float32 pt=int64"
+      ],
+      "mlx_shape": [
+        50
+      ],
+      "pt_shape": [
+        50
+      ],
+      "mlx_dtype": "float32",
+      "pt_dtype": "int64",
+      "max_abs_err": 0.9799995422363281,
+      "mean_abs_err": 0.4900041198730469
+    }
+  ],
+  "get_sampling_sigmas helper": [
+    {
+      "name": "get_sampling_sigmas(50, shift=5)",
+      "ok": true,
+      "notes": [],
+      "mlx_shape": [
+        50
+      ],
+      "pt_shape": [
+        50
+      ],
+      "mlx_dtype": "float32",
+      "pt_dtype": "float32",
+      "max_abs_err": 1.1920928955078125e-07,
+      "mean_abs_err": 2.339482307434082e-08
+    },
+    {
+      "name": "get_sampling_sigmas(50, shift=1)",
+      "ok": true,
+      "notes": [],
+      "mlx_shape": [
+        50
+      ],
+      "pt_shape": [
+        50
+      ],
+      "mlx_dtype": "float32",
+      "pt_dtype": "float32",
+      "max_abs_err": 0.0,
+      "mean_abs_err": 0.0
+    }
+  ],
+  "SLG layer-skip semantics": [
+    {
+      "name": "SLG semantics \u2014 i == slg_layer skip (negative pass only)",
+      "ok": false,
+      "notes": [
+        "found 0 slg_layer references in fusion.py",
+        "has 'i == slg_layer' branch: False",
+        "has 'slg_layer > 0' guard: False"
+      ],
+      "matches": []
+    }
+  ]
+}

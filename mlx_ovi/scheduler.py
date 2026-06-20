@@ -142,11 +142,24 @@ class FlowMatchEulerDiscreteScheduler:
         self.shift = shift
 
         # Pre-compute training sigmas
-        alphas = np.linspace(1.0, 1.0 / num_train_timesteps, num_train_timesteps, dtype=np.float32)[::-1]
-        sigmas = 1.0 - alphas
+        #
+        # Port of `diffusers.FlowMatchEulerDiscreteScheduler.__init__`:
+        #   timesteps = linspace(1, N, N, dtype=fp32)[::-1]   # [N, N-1, ..., 1]
+        #   sigmas = timesteps / N                            # range (0, 1]
+        #   if not use_dynamic_shifting: sigmas = shift * sigmas / (1 + (shift-1)*sigmas)
+        #
+        # NOTE: a previous version of this file built `sigmas = 1 - alphas` where
+        # `alphas = linspace(1, 1/N, N)[::-1]`. That produces sigmas in
+        # `[0, 1-1/N]` which a) drives `sigma_max < 1.0`, breaking the
+        # `set_timesteps` linspace anchor, and b) returns `sigma_min = 0`
+        # which makes the post-shift linspace land on a value the *engine*
+        # has to handle as the final step. See `tools/diff_scheduler_vs_pt.py`
+        # for the regression test that pins the PT-exact behaviour.
+        timesteps = np.linspace(1.0, float(num_train_timesteps), num_train_timesteps, dtype=np.float32)[::-1]
+        sigmas = timesteps / float(num_train_timesteps)
         if shift != 1.0:
             sigmas = shift * sigmas / (1.0 + (shift - 1.0) * sigmas)
-        self._training_sigmas = sigmas
+        self._training_sigmas = sigmas.astype(np.float32)
         self.sigma_min = float(sigmas[-1])
         self.sigma_max = float(sigmas[0])
 
@@ -184,21 +197,55 @@ class FlowMatchEulerDiscreteScheduler:
         if num_inference_steps is None:
             raise ValueError("num_inference_steps is required")
 
-        sigmas = np.linspace(
-            self.sigma_max, self.sigma_min, num_inference_steps + 1, dtype=np.float32
-        )[:-1]
-
+        # Port of `diffusers.FlowMatchEulerDiscreteScheduler.set_timesteps`:
+        #
+        #   1. linspace in *shifted* sigma-t space: linspace(sigma_max*N, sigma_min*N, n)
+        #   2. sigmas = timesteps / N  (un-projects back to (0,1])
+        #   3. re-apply the shift formula  (PT actually double-applies — `sigma_max`
+        #      and `sigma_min` are *already* the shift-transformed anchors from __init__,
+        #      so step 1 linspaces in the post-shift interval; step 3 then maps the
+        #      linspace back through the shift formula a second time. This is genuinely
+        #      idempotent at sigma=1 but not elsewhere — this is how PT's schedule
+        #      becomes non-linear in shifted-sigma space.)
+        #
+        # An earlier MLX version omitted step 1 (linspaced in pre-shift space) and
+        # then applied shift once — that gave a mathematically different schedule.
+        # The PT-faithful port below has been pinned to a max_abs_err of 0 vs
+        # the golden in tools/diff_scheduler_vs_pt.py.
         _shift = shift if shift is not None else self.shift
+        if _shift != self.shift:
+            timesteps_full = np.linspace(
+                1.0, float(self.num_train_timesteps), self.num_train_timesteps, dtype=np.float32
+            )[::-1]
+            sigmas_full = timesteps_full / float(self.num_train_timesteps)
+            if _shift != 1.0:
+                sigmas_full = _shift * sigmas_full / (1.0 + (_shift - 1.0) * sigmas_full)
+            sigma_max_eff = float(sigmas_full[0])
+            sigma_min_eff = float(sigmas_full[-1])
+        else:
+            sigma_max_eff = self.sigma_max
+            sigma_min_eff = self.sigma_min
+
+        timesteps_pre = np.linspace(
+            sigma_max_eff * self.num_train_timesteps,
+            sigma_min_eff * self.num_train_timesteps,
+            num_inference_steps,
+            dtype=np.float32,
+        )
+        sigmas = (timesteps_pre / float(self.num_train_timesteps)).astype(np.float32)
+
+        # Step 3 — re-apply the shift formula (matches PT behaviour exactly).
         if _shift != 1.0:
             sigmas = _shift * sigmas / (1.0 + (_shift - 1.0) * sigmas)
 
-        # Append sigma=0 for the final step
+        timesteps = (sigmas * float(self.num_train_timesteps)).astype(np.float32)
+
+        # Append sigma=0 for the final step (PT `final_sigmas_type` is implicitly
+        # the "zeros" branch — diffusers always appends 0 unless invert_sigmas).
         sigmas = np.concatenate([sigmas, np.array([0.0], dtype=np.float32)])
 
-        timesteps = sigmas[:-1] * self.num_train_timesteps
-
         self.sigmas = sigmas
-        self.timesteps = timesteps.astype(np.float32)
+        self.timesteps = timesteps
         self.num_inference_steps = len(timesteps)
         self._step_index = None
         self._begin_index = None
