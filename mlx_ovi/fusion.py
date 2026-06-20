@@ -12,10 +12,14 @@ that still "looks like a video," so it must be gated hard against the PT oracle
 Key facts reproduced exactly from PT reference (brief §2.3):
   - `inject_cross_attention_kv_projections()` adds to EVERY cross-attn block in
     BOTH towers: `k_fusion` (Linear), `v_fusion` (Linear),
-    `pre_attn_norm_fusion` (affine WanLayerNorm), `norm_k_fusion` (WanRMSNorm
-    if qk_norm else Identity). Weights are DIVIDED BY 10 *at init* in PT, but
-    the converted checkpoint already contains the /10 weights.  DO NOT divide
-    again at load (see weights_manifest.json L53).
+    pre_attn_norm_fusion (affine WanLayerNorm), norm_k_fusion (WanRMSNorm
+    if qk_norm else Identity). At init in PT the fusion Linear weights are
+    DIVIDED BY 10 *for the VIDEO tower only* (FusionModel.init_weights iterates
+    self.video_model.named_modules() exclusively; the audio tower's k_fusion/
+    v_fusion are NOT divided). This only shapes random init — the trained
+    checkpoint stores final values, so the load path passes weights through
+    UNMODIFIED. DO NOT divide again at load (see weights_manifest.json L53 and
+    mlx_port_docs/p3-3_fusion_invariants_checklist.md §6).
   - `single_fusion_block_forward` per layer:
       1. audio self-attn (modulated)
       2. video self-attn (modulated)
@@ -38,11 +42,12 @@ Weight naming convention (1:1 mapping from PT → MLX, weights_manifest.json):
     where <tower> ∈ {video_model, audio_model}, N ∈ [0, 29].
     Total: 7 fusion tensors × 30 blocks × 2 towers = 420 fusion keys.
 
-÷10 init: baked into checkpoint (weights_manifest.json §fusion_injection).
-    The PT FusionModel.init_weights() calls mod.weight.div_(10.0) on all
-    fusion nn.Linear layers. The saved checkpoint contains the already-divided
-    weights. Our converter passes them through (identity mapping; no scaling).
-    The MLX load path must NOT apply ÷10 again.
+÷10 init: VIDEO-TOWER-ONLY, init-time only (weights_manifest.json §fusion_injection).
+    The PT FusionModel.init_weights() calls mod.weight.div_(10.0) on the fusion
+    nn.Linear layers of self.video_model ONLY — the audio tower's fusion Linears
+    are left unscaled. This shapes random initialization only; the trained
+    checkpoint stores final values. Our converter passes them through (identity
+    mapping; no scaling). The MLX load path must NOT apply ÷10 (to either tower).
 """
 
 from __future__ import annotations
