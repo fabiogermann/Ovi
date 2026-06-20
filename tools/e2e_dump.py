@@ -121,7 +121,8 @@ with torch.no_grad():
     print(f"  Audio output: {list(audio_out_cpu.shape)}", flush=True)
 
     # Video forward
-    video_seq_len = VIDEO_LATENT_LEN * VIDEO_H_LATENT * VIDEO_W_LATENT  # 62775
+    # Video forward — actual seq after patch (1,2,2) on 31x45x45 ≈ 31*23*23
+    video_seq_len = 31 * 23 * 23  # 16,399 — not 31*45*45 = 62,775
     video_out = video_tower.forward(
         x=[video_input[0]], t=t_tensor, context=[text_ctx[0]],
         seq_len=video_seq_len, y=None, first_frame_is_clean=False,
