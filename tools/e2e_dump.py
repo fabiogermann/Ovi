@@ -30,6 +30,12 @@ sys.path.insert(0, "/workspace/Ovi")
 torch.cuda.current_device = lambda: 0
 torch.cuda.is_available = lambda: False
 
+# Monkey-patch flash_attention for CPU BEFORE importing WanModel
+import ovi.modules.attention as attn_mod
+import ovi.modules.model as model_mod
+model_mod.flash_attention = attn_mod.attention  # redirect to CPU-compatible attention
+attn_mod.flash_attention = attn_mod.attention
+
 t0 = time.time()
 print("=== E2E PT reference dump 720x720_5s seed=0 (meta-device) ===", flush=True)
 
@@ -99,7 +105,8 @@ torch.manual_seed(SEED)
 video_input = torch.randn(1, VIDEO_IN_DIM, VIDEO_LATENT_LEN, VIDEO_H_LATENT, VIDEO_W_LATENT, dtype=torch.bfloat16)
 audio_input = torch.randn(1, AUDIO_LATENT_LEN, AUDIO_IN_DIM, dtype=torch.bfloat16)
 t_tensor = torch.tensor([1.0], dtype=torch.float32)
-text_ctx = torch.zeros(1, TEXT_LEN, DIM, dtype=torch.bfloat16)
+# text_embedding expects T5 output dim=4096, not DiT dim=3072
+text_ctx = torch.zeros(1, TEXT_LEN, 4096, dtype=torch.bfloat16)
 
 results = {"seed": np.array(SEED, dtype=np.int64)}
 
