@@ -19,7 +19,11 @@ print(f"[e2e_v3] Starting...", flush=True)
 # Build and load video tower
 print(f"[e2e_v3] Building video tower...", flush=True)
 from ovi.modules.model import WanModel
-video_tower = WanModel(48, 48, (1,2,2), 3072, 24, 30, 14336, 256, 512, True, True, 1e-6)
+video_tower = WanModel(
+    model_type='t2v', in_dim=48, out_dim=48, patch_size=(1,2,2),
+    dim=3072, num_heads=24, num_layers=30, ffn_dim=14336,
+    freq_dim=256, text_len=512, qk_norm=True, cross_attn_norm=True, eps=1e-6,
+)
 
 print(f"[e2e_v3] Loading video weights...", flush=True)
 vid_state = {}
@@ -34,7 +38,12 @@ print(f"[e2e_v3] Video tower loaded", flush=True)
 
 # Build and load audio tower
 print(f"[e2e_v3] Building audio tower...", flush=True)
-audio_tower = WanModel(20, 20, (1,), 3072, 24, 30, 14336, 256, 512, True, True, 1e-6)
+audio_tower = WanModel(
+    model_type='t2a', in_dim=20, out_dim=20, patch_size=(1,),
+    dim=3072, num_heads=24, num_layers=30, ffn_dim=14336,
+    freq_dim=256, text_len=512, qk_norm=True, cross_attn_norm=True, eps=1e-6,
+    temporal_rope_scaling_factor=0.19676,
+)
 
 print(f"[e2e_v3] Loading audio weights...", flush=True)
 aud_state = {}
