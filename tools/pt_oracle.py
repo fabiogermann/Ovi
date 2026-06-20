@@ -1361,6 +1361,7 @@ def dump_e2e(out_path: str, seed: int = 0,
     Only runs when all checkpoints are available.
     """
     _torch_seed(seed)
+    _ensure_cpu_attention()  # monkey-patch torch.cuda before any Ovi import
     try:
         _import_ovi()
     except ImportError as e:
@@ -1408,7 +1409,7 @@ def dump_e2e(out_path: str, seed: int = 0,
         "video_guidance_scale": 4.0,
         "audio_guidance_scale": 3.0,
         "slg_layer": 0,
-        "ckpt_dir": str(Path(ckpt_path).parent),
+        "ckpt_dir": str(Path(ckpt_path).parent.parent),  # ckpts/ dir containing Ovi/, Wan2.2-TI2V-5B/, MMAudio/
     })
 
     engine = OviFusionEngine(config=config, device=device, target_dtype=torch.bfloat16)
