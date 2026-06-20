@@ -1,10 +1,7 @@
-#!/usr/bin/env python3
-import sys
+import sys, time
 sys.path.insert(0, '/workspace/Ovi')
-try:
-    from ovi.ovi_fusion_engine import OviFusionEngine
-    print("OviFusionEngine import: OK")
-except Exception as e:
-    print(f"Import failed: {e}")
-    import traceback
-    traceback.print_exc()
+print("importing ovi...", flush=True)
+t0 = time.time()
+import ovi.modules.model
+print(f"ovi import OK in {time.time()-t0:.1f}s", flush=True)
+print(f"WanModel available: {hasattr(ovi.modules.model, 'WanModel')}", flush=True)
