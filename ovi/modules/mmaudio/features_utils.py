@@ -1,12 +1,18 @@
 from typing import Literal, Optional
 
-import open_clip
+try:
+    import open_clip
+    from open_clip import create_model_from_pretrained
+    _HAS_OPEN_CLIP = True
+except ImportError:
+    open_clip = None
+    create_model_from_pretrained = None
+    _HAS_OPEN_CLIP = False
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
-from open_clip import create_model_from_pretrained
-from torchvision.transforms import Normalize
 
 from .ext.autoencoder import AutoEncoderModule
 from .ext.autoencoder.distributions import DiagonalGaussianDistribution
