@@ -1,0 +1,3 @@
+Multiple distributions found for package optimum. Picked distribution: optimum
+[e2e_v5] === Starting... free: 8.0Gi
+[e2e_v5] [1/5] Building video tower (bf16)...
