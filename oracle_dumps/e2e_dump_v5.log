@@ -1,3 +1,23 @@
 Multiple distributions found for package optimum. Picked distribution: optimum
 [e2e_v5] === Starting... free: 8.0Gi
 [e2e_v5] [1/5] Building video tower (bf16)...
+  Building on meta device...
+[e2e_v5] [1/5] Loading video weights (bf16)...
+  Video: 4,999,787,712 params (10.0 GB bf16)
+[e2e_v5] [2/5] Building audio tower (meta-device)...
+[e2e_v5] [2/5] Loading audio weights (bf16)...
+  Audio: 5,527,581,716 params (11.1 GB bf16)
+  Total towers: 21.1 GB bf16
+[e2e_v5] [3/5] Forward pass (block-by-block)...
+Traceback (most recent call last):
+  File "/workspace/ovi-mlx/tools/e2e_dump_v5.py", line 107, in <module>
+    t_emb_a = audio_tower.time_embedding(audio_tower.time_projection(audio_tower.sin_embed(t_val)))
+                                                                     ^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/ovi-mlx/.venv/lib/python3.13/site-packages/diffusers/models/modeling_utils.py", line 276, in __getattr__
+    return super().__getattr__(name)
+           ~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "/workspace/ovi-mlx/.venv/lib/python3.13/site-packages/torch/nn/modules/module.py", line 1928, in __getattr__
+    raise AttributeError(
+        f"'{type(self).__name__}' object has no attribute '{name}'"
+    )
+AttributeError: 'WanModel' object has no attribute 'sin_embed'

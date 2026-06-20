@@ -39,11 +39,13 @@ print(f"[e2e_v5] === Starting... free: {os.popen('free -h').read().split()[15]}"
 print("[e2e_v5] [1/5] Building video tower (bf16)...", flush=True)
 from ovi.modules.model import WanModel
 
-video_tower = WanModel(
-    model_type='t2v', in_dim=48, out_dim=48, patch_size=(1,2,2),
-    dim=3072, num_heads=24, num_layers=30, ffn_dim=14336,
-    freq_dim=256, text_len=512, qk_norm=True, cross_attn_norm=True, eps=1e-6,
-).to(dtype=torch.bfloat16)
+print("  Building on meta device...", flush=True)
+with torch.device('meta'):
+    video_tower = WanModel(
+        model_type='t2v', in_dim=48, out_dim=48, patch_size=(1,2,2),
+        dim=3072, num_heads=24, num_layers=30, ffn_dim=14336,
+        freq_dim=256, text_len=512, qk_norm=True, cross_attn_norm=True, eps=1e-6,
+    )
 
 print("[e2e_v5] [1/5] Loading video weights (bf16)...", flush=True)
 vid_state = {}
@@ -51,19 +53,23 @@ with safetensors.safe_open(CKPT_PATH, framework="pt", device="cpu") as sf:
     for k in sf.keys():
         if k.startswith('video_model.'):
             vid_state[k[12:]] = sf.get_tensor(k)
-video_tower.load_state_dict(vid_state, strict=False)
-video_tower.eval()
-nvid = sum(p.numel() for p in video_tower.parameters())
+video_tower.load_state_dict(vid_state, strict=False, assign=True)
 del vid_state; gc.collect()
+
+video_tower = video_tower.to(dtype=torch.bfloat16).eval()
+for p in video_tower.parameters(): p.requires_grad_(False)
+video_tower.set_rope_params()
+nvid = sum(p.numel() for p in video_tower.parameters())
 print(f"  Video: {nvid:,} params ({nvid*2/1e9:.1f} GB bf16)", flush=True)
 
-print("[e2e_v5] [2/5] Building audio tower (bf16)...", flush=True)
-audio_tower = WanModel(
-    model_type='t2a', in_dim=20, out_dim=20, patch_size=(1,),
-    dim=3072, num_heads=24, num_layers=30, ffn_dim=14336,
-    freq_dim=256, text_len=512, qk_norm=True, cross_attn_norm=True, eps=1e-6,
-    temporal_rope_scaling_factor=0.19676,
-).to(dtype=torch.bfloat16)
+print("[e2e_v5] [2/5] Building audio tower (meta-device)...", flush=True)
+with torch.device('meta'):
+    audio_tower = WanModel(
+        model_type='t2a', in_dim=20, out_dim=20, patch_size=(1,),
+        dim=3072, num_heads=24, num_layers=30, ffn_dim=14336,
+        freq_dim=256, text_len=512, qk_norm=True, cross_attn_norm=True, eps=1e-6,
+        temporal_rope_scaling_factor=0.19676,
+    )
 
 print("[e2e_v5] [2/5] Loading audio weights (bf16)...", flush=True)
 aud_state = {}
@@ -71,10 +77,13 @@ with safetensors.safe_open(CKPT_PATH, framework="pt", device="cpu") as sf:
     for k in sf.keys():
         if k.startswith('audio_model.'):
             aud_state[k[12:]] = sf.get_tensor(k)
-audio_tower.load_state_dict(aud_state, strict=False)
-audio_tower.eval()
-naud = sum(p.numel() for p in audio_tower.parameters())
+audio_tower.load_state_dict(aud_state, strict=False, assign=True)
 del aud_state; gc.collect()
+
+audio_tower = audio_tower.to(dtype=torch.bfloat16).eval()
+for p in audio_tower.parameters(): p.requires_grad_(False)
+audio_tower.set_rope_params()
+naud = sum(p.numel() for p in audio_tower.parameters())
 print(f"  Audio: {naud:,} params ({naud*2/1e9:.1f} GB bf16)", flush=True)
 print(f"  Total towers: {(nvid+naud)*2/1e9:.1f} GB bf16", flush=True)
 
