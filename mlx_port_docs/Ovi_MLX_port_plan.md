@@ -250,3 +250,18 @@ A component that fails its gate **blocks the phase.** RoPE and fusion are the ex
 - NOT done off-Apple (deferred to Mac): (1) the full 7-prompt batch — CPU T5 encoding is ~10 min/prompt, exceeds the worker iteration budget; (2) the DiT `text_embedding` layer application — `model.safetensors` (DiT weights) was not on disk, so `has_dit_embedding=False` and MLX consumers must apply the DiT text_embedding layer themselves.
 
 **ACTION on Mac (M1 Pro / Metal):** Re-run the umT5 precompute for the FULL prompt set with DiT weights present, and re-validate the text_embedding oracle end-to-end (Gate 2) against the real DiT text_embedding layer. Add this to MAC_RUNBOOK.md (p6-2) as an explicit Gate-2 revalidation step. The single-prompt off-Apple dump is the format reference, not the final validated artifact.
+
+
+---
+## ⚠️ Mac/Metal revalidation TODO — Tier-3 e2e reference (p5-3)
+
+The full-resolution **720x720_5s e2e PyTorch reference dump is CPU-prohibitive** and was abandoned off-Apple:
+a single video-tower forward pass at 16,399 tokens (720x720, 31 frames, dim 3072, 30 layers) ran 5+ hours on
+CPU without completing (audio tower finished in ~9 min; video O(seq^2) attention does not finish in usable time).
+
+**Off-Apple deliverable for p5-3:** engine.py (t2v + i2v) + a SMALL-SCALE e2e reference (minimal frames,
+smallest /32 dims, sample_steps=2) proving the pipeline runs end-to-end. This is NOT the validation reference.
+
+**ACTION on Mac (M1 Pro / Metal):** Generate the full 720x720_5s Tier-3 PyTorch e2e reference (latent trajectory +
+decoded frames + waveform, fixed seed) and run Gate Tier-3 (PSNR>=30dB + audio sync) MLX-vs-PT there. Metal makes the
+full video forward tractable; CPU does not. Fold into MAC_RUNBOOK.md (p6-2) as the Tier-3 step.
