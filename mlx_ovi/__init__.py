@@ -97,4 +97,19 @@ def __getattr__(name: str):
         from .scheduler import get_sampling_sigmas; return get_sampling_sigmas
     if name == "time_shift":
         from .scheduler import time_shift; return time_shift
+    # Quantization (Phase 6 — separate experiment, never during fidelity)
+    if name == "quantize_dit_tower":
+        from .quantize import quantize_dit_tower; return quantize_dit_tower
+    if name == "dequantize_dit_tower":
+        from .quantize import dequantize_dit_tower; return dequantize_dit_tower
+    if name == "memory_report":
+        from .quantize import memory_report; return memory_report
+    if name == "QuantizedLinear":
+        from .quantize import QuantizedLinear; return QuantizedLinear
+    if name == "QuantizedConv1d":
+        from .quantize import QuantizedConv1d; return QuantizedConv1d
+    if name == "QuantizedConv3d":
+        from .quantize import QuantizedConv3d; return QuantizedConv3d
+    if name == "QuantizedState":
+        from .quantize import QuantizedState; return QuantizedState
     raise AttributeError(f"module 'mlx_ovi' has no attribute {name!r}")
