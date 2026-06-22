@@ -1100,23 +1100,23 @@ def dump_vae_decode(out_path: str, seed: int = 0,
     from ovi.modules.vae2_2 import Wan2_2_VAE
 
     device = _torch_device()
-    vae = Wan2_2_VAE(z_dim=48)
+    vae = Wan2_2_VAE(z_dim=48, device=device)
 
     if vae_ckpt and os.path.exists(vae_ckpt):
         state = torch.load(vae_ckpt, map_location="cpu", weights_only=True)
-        vae.load_state_dict(state, strict=False)
+        vae.model.load_state_dict(state, strict=False)
     else:
         _log("WARNING: No VAE checkpoint; using random weights (shapes only).")
 
-    vae = vae.to(device)
-    vae.eval()
+    vae.model.to(device)
+    vae.model.eval()
 
-    B, C, F, H, W = 1, 48, 4, 90, 90  # small test frame batch
+    B, C, F, H, W = 1, 48, 1, 8, 8  # small test frame batch (CPU-safe)
     z = torch.randn(B, C, F, H, W, device=device)
-    scale = [1.0]
+    scale = vae.scale  # [mean_tensor, 1/std_tensor]
 
     with torch.no_grad():
-        decoded = vae.decode(z, scale)
+        decoded = vae.model.decode(z, scale)
         # decoded: [B, 3, F*4, H*16, W*16]
         frame_0 = decoded[0, :, 0]  # first decoded frame: [3, H_dec, W_dec]
 
@@ -1751,17 +1751,17 @@ def dump_text_embedding(
 
         # Load video_model.text_embedding weights (video and audio share identical text_embedding)
         tex_weights: dict[str, torch.Tensor] = {}
-        for prefix in ("video_model.", "audio_model."):
-            for layer in (0, 2):
-                for ptype in ("weight", "bias"):
-                    key_src = f"{prefix}text_embedding.{layer}.{ptype}"
-                    key_dst = f"{layer}.{ptype}"
-                    if key_src in dit_state and key_dst not in tex_weights:
-                        tex_weights[key_dst] = dit_state[key_src]
-                        break  # one source is enough
-                else:
+        for layer in (0, 2):
+            for ptype in ("weight", "bias"):
+                key_dst = f"{layer}.{ptype}"
+                if key_dst in tex_weights:
                     continue
-                break
+                # Try video_model first, fall back to audio_model
+                for prefix in ("video_model.", "audio_model."):
+                    key_src = f"{prefix}text_embedding.{layer}.{ptype}"
+                    if key_src in dit_state:
+                        tex_weights[key_dst] = dit_state[key_src]
+                        break
 
         if tex_weights:
             dit_text_embed.load_state_dict(tex_weights, strict=False)

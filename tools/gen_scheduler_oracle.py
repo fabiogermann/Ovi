@@ -19,7 +19,8 @@ import numpy as np
 import torch
 
 # Reach the upstream Ovi repo for the PT reference schedulers.
-sys.path.insert(0, "/workspace/Ovi")
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_REPO_ROOT))
 
 from ovi.utils.fm_solvers_unipc import FlowUniPCMultistepScheduler
 from ovi.utils.fm_solvers import get_sampling_sigmas as pt_get_sampling_sigmas
@@ -95,7 +96,7 @@ def main():
     out.update({f"ss_steps50_shift5_{k}": v for k, v in collect_sampling_sigmas(50, 5.0).items()})
     out.update({f"ss_steps50_shift1_{k}": v for k, v in collect_sampling_sigmas(50, 1.0).items()})
 
-    out_path = Path("/workspace/ovi-mlx/tests/data/pt_scheduler_oracle.npz")
+    out_path = _REPO_ROOT / "tests" / "data" / "pt_scheduler_oracle.npz"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     np.savez(out_path, **out)
     print(f"wrote {out_path}  ({os.path.getsize(out_path)} bytes, {len(out)} arrays)")

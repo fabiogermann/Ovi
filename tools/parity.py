@@ -35,8 +35,13 @@ DEFAULT_THRESHOLDS: dict[str, float] = {
 # ── helpers ──────────────────────────────────────────────────────────────────
 
 def load_npz(path: str | Path) -> dict[str, np.ndarray]:
-    """Load a .npz file and return a dict of array-name → array."""
-    with np.load(path, allow_pickle=False) as data:
+    """Load a .npz file and return a dict of array-name → array.
+
+    allow_pickle=True is required to handle object-dtype arrays (e.g.
+    text_embed/prompts) that may be stored in oracle NPZs. Non-numeric
+    arrays are filtered out during comparison by _is_numeric().
+    """
+    with np.load(path, allow_pickle=True) as data:
         return {key: data[key] for key in sorted(data.files)}
 
 
@@ -202,11 +207,13 @@ def compare_npz(
         ``oracle_only`` (list[str]) — keys only in oracle.
         ``candidate_only`` (list[str]) — keys only in candidate.
     """
-    # Merge provided thresholds with defaults
+    # Merge provided thresholds with defaults.
+    # If a threshold is explicitly set to None, it disables that metric.
     merged = dict(DEFAULT_THRESHOLDS)
     if thresholds:
         merged.update(thresholds)
-    thresholds = merged
+    # Remove disabled metrics (None values) after merge
+    thresholds = {k: v for k, v in merged.items() if v is not None}
     oracle = load_npz(oracle_path)
     candidate = load_npz(candidate_path)
 
@@ -363,7 +370,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     # Resolve thresholds
-    thresholds: dict[str, float] = dict(DEFAULT_THRESHOLDS)
+    # Start with defaults; profile can override (including setting a metric to null
+    # to disable it — null values are preserved so compare_npz can strip them).
+    thresholds: dict = dict(DEFAULT_THRESHOLDS)
     if args.thresholds:
         with open(args.thresholds) as f:
             file_thresholds = json.load(f)

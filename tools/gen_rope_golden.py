@@ -25,8 +25,10 @@ import sys
 
 import numpy as np
 import torch
+from pathlib import Path
 
-sys.path.insert(0, "/workspace/ovi-mlx")
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_REPO_ROOT))
 
 # ── Ovi RoPE constants (from model.py / brief §2.4) ──────────────────────────
 HEAD_DIM = 128            # dim // num_heads
@@ -231,7 +233,7 @@ def main():
     golden["meta/video_grids"] = np.bytes_(json.dumps(VIDEO_GRIDS))
     golden["meta/audio_grids"] = np.bytes_(json.dumps(AUDIO_GRIDS))
 
-    out_path = "/workspace/ovi-mlx/data/rope_golden_pt.npz"
+    out_path = str(_REPO_ROOT / "data" / "rope_golden_pt.npz")
     np.savez_compressed(out_path, **golden)
     print(f"Wrote {len([k for k in golden if not k.startswith('meta/')])} golden arrays "
           f"({len(golden)} keys total) → {out_path}")
