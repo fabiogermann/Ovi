@@ -235,13 +235,17 @@ class UpSample1d(nn.Module):
         x = mx.pad(x, [(0, 0), (0, 0), (self.pad, self.pad)], mode="edge")
 
         # Expand filter to [C, 1, kernel_size] for grouped conv_transpose1d
-        # mx.conv_transpose1d weight layout: (C_out, C_in_groups, K)
-        # For groups=C: each channel has its own filter → (C, 1, K)
+        # mx.conv_transpose1d weight layout: (C_out, K, C_in/groups)
+        # For groups=C: f needs to be (C, K, 1); self.filter is (1,1,K) → tile → (C,1,K) → (C,K,1).
         f = mx.tile(self.filter, (C, 1, 1))  # (C, 1, kernel_size)
+        f = mx.transpose(f, (0, 2, 1))       # (C, kernel_size, 1)
 
+        # MLX conv_transpose1d expects BLC input; transpose BCT→BLC and back.
+        x = mx.transpose(x, (0, 2, 1))  # BCT → BLC
         x = self.ratio * mx.conv_transpose1d(
             x, f, stride=self.stride, padding=0, groups=C
         )
+        x = mx.transpose(x, (0, 2, 1))  # BLC → BCT
         # Trim edges
         x = x[..., self.pad_left : -self.pad_right]
         return x
@@ -306,10 +310,16 @@ class LowPassFilter1d(nn.Module):
                 x, [(0, 0), (0, 0), (self.pad_left, self.pad_right)], mode=pad_mode
             )
 
-        # Expand filter to [C, 1, kernel_size] for grouped conv1d
-        f = mx.tile(self.filter, (C, 1, 1))
+        # Expand filter for grouped conv1d in BLC format.
+        # mx.conv1d weight layout: (out_ch, K, in_per_group).
+        # For groups=C: (C, K, 1); self.filter is (1,1,K) → tile → (C,1,K) → (C,K,1).
+        f = mx.tile(self.filter, (C, 1, 1))  # (C, 1, kernel_size)
+        f = mx.transpose(f, (0, 2, 1))       # (C, kernel_size, 1)
 
+        # MLX conv1d expects BLC input; transpose BCT→BLC and back.
+        x = mx.transpose(x, (0, 2, 1))  # BCT → BLC
         out = mx.conv1d(x, f, stride=self.stride, padding=0, groups=C)
+        out = mx.transpose(out, (0, 2, 1))  # BLC → BCT
         return out
 
 
@@ -461,7 +471,10 @@ class Conv1dSame(nn.Module):
     def __call__(self, x: mx.array) -> mx.array:
         if self.pad > 0:
             x = mx.pad(x, [(0, 0), (0, 0), (self.pad, self.pad)], mode="constant")
-        return self.conv(x)
+        # MLX Conv1d expects BLC; transpose BCT→BLC and back.
+        x = mx.transpose(x, (0, 2, 1))  # BCT → BLC
+        x = self.conv(x)
+        return mx.transpose(x, (0, 2, 1))  # BLC → BCT
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -578,13 +591,17 @@ class BigVGAN(nn.Module):
         Returns:
             Waveform, shape (B, 1, T_wav).
         """
-        # Pre-conv
+        # Pre-conv: BCT → BLC for nn.Conv1d, then back to BCT.
+        x = mx.transpose(x, (0, 2, 1))
         x = self.conv_pre(x)
+        x = mx.transpose(x, (0, 2, 1))
 
         # Upsample + AMP blocks
         for i in range(self.num_upsamples):
-            # Upsample
+            # Upsample (nn.ConvTranspose1d): BCT → BLC → BCT
+            x = mx.transpose(x, (0, 2, 1))
             x = self.ups[i](x)
+            x = mx.transpose(x, (0, 2, 1))
             # AMP blocks (sum over multiple kernel sizes)
             xs = None
             for j in range(self.num_kernels):
@@ -597,7 +614,10 @@ class BigVGAN(nn.Module):
 
         # Post-conv
         x = self.activation_post(x)
+        # conv_post: BCT → BLC for nn.Conv1d, then back to BCT.
+        x = mx.transpose(x, (0, 2, 1))
         x = self.conv_post(x)
+        x = mx.transpose(x, (0, 2, 1))
 
         if self.use_tanh_at_final:
             x = mx.tanh(x)

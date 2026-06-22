@@ -1,9 +1,11 @@
 """Cross-check rope.py numpy implementation against PT oracle .npz."""
 
 import sys
+import pathlib
 import numpy as np
 
-sys.path.insert(0, "/workspace/ovi-mlx")
+_PROJECT_ROOT = pathlib.Path(__file__).parent.parent.resolve()
+sys.path.insert(0, str(_PROJECT_ROOT))
 
 from mlx_ovi.rope import (
     rope_params, build_video_freqs, build_audio_freqs,
@@ -57,12 +59,12 @@ candidate = {
     "rope/audio/rope_apply_1d/grid_sizes": grid_1d,
 }
 
-candidate_path = "/workspace/ovi-mlx/data/candidate_rope.npz"
+candidate_path = str(_PROJECT_ROOT / "data" / "candidate_rope.npz")
 np.savez_compressed(candidate_path, **candidate)
 print(f"Saved candidate to {candidate_path}")
 
 # Compare using parity.py
-oracle_path = "/workspace/ovi-mlx/data/oracle_rope_numpy.npz"
+oracle_path = str(_PROJECT_ROOT / "data" / "oracle_rope_numpy.npz")
 result = compare_npz(oracle_path, candidate_path)
 print(f"\nOverall: {'PASS' if result['overall_pass'] else 'FAIL'}")
 

@@ -11,10 +11,12 @@
 """
 
 import os, sys
+import pathlib
 
 # We are on Linux — MLX won't import. Test the pure-numpy portions and
 # verify the module structure by parsing the source.
-sys.path.insert(0, "/workspace/ovi-mlx")
+_PROJECT_ROOT = pathlib.Path(__file__).parent.parent.resolve()
+sys.path.insert(0, str(_PROJECT_ROOT))
 
 # ── 1. RoPE frequency table verification (numpy-based, no MLX) ──
 def test_rope_freqs():
@@ -116,7 +118,7 @@ def test_module_structure():
     print("=== Test 3: Module source structure ===")
     import ast
 
-    src = open("/workspace/ovi-mlx/mlx_ovi/dit.py").read()
+    src = open(str(_PROJECT_ROOT / "mlx_ovi" / "dit.py")).read()
 
     required = [
         # Audio patch embedding
@@ -183,7 +185,7 @@ def test_oracle():
     print("=== Test 4: Oracle comparison (audio RoPE) ===")
     import numpy as np
 
-    oracle_path = "/workspace/ovi-mlx/reference_rope.npz"
+    oracle_path = str(_PROJECT_ROOT / "reference_rope.npz")
     if not os.path.exists(oracle_path):
         print(f"  Oracle file {oracle_path} not found — skipping (not blocking)")
         print("  Run on macOS with MLX and PT oracle to validate.")

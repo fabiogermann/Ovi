@@ -35,7 +35,8 @@ import os
 import sys
 from pathlib import Path
 
-sys.path.insert(0, "/workspace/ovi-mlx")
+_PROJECT_ROOT = Path(__file__).parent.parent.resolve()
+sys.path.insert(0, str(_PROJECT_ROOT))
 
 # ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -76,8 +77,8 @@ def test_cross_attention_logic():
       - Two SDPA calls (text + fusion), summed before reshape → o
     """
     print("=== Test 1: Cross-attention logic ===")
-    source = ast.unparse(parse_source("/workspace/ovi-mlx/mlx_ovi/fusion.py"))
-    f = find_func(parse_source("/workspace/ovi-mlx/mlx_ovi/fusion.py"),
+    source = ast.unparse(    parse_source(str(_PROJECT_ROOT / "mlx_ovi" / "fusion.py")))
+    f = find_func(    parse_source(str(_PROJECT_ROOT / "mlx_ovi" / "fusion.py")),
                   "single_fusion_cross_attention_forward")
     f_source = ast.unparse(f)
 
@@ -149,7 +150,7 @@ def test_cross_attention_ffn_wrapper():
       - norm2 → AdaLN (shift=e[3], scale=e[4]) → FFN → residual gate (e[5])
     """
     print("=== Test 2: Cross-attention + FFN wrapper ===")
-    f = find_func(parse_source("/workspace/ovi-mlx/mlx_ovi/fusion.py"),
+    f = find_func(    parse_source(str(_PROJECT_ROOT / "mlx_ovi" / "fusion.py")),
                   "single_fusion_cross_attention_ffn_forward")
     f_source = ast.unparse(f)
 
@@ -198,7 +199,7 @@ def test_fusion_block_ordering():
       4. Video cross-attends into og_audio
     """
     print("=== Test 3: Fusion block ordering (CRITICAL) ===")
-    f = find_func(parse_source("/workspace/ovi-mlx/mlx_ovi/fusion.py"),
+    f = find_func(    parse_source(str(_PROJECT_ROOT / "mlx_ovi" / "fusion.py")),
                   "single_fusion_block_forward")
     f_source = ast.unparse(f)
     lines = f_source.split("\n")
@@ -280,7 +281,7 @@ def test_shape_assertions():
     """
     print("=== Test 4: Shape assertions hardening ===")
     f_source = ast.unparse(
-        find_func(parse_source("/workspace/ovi-mlx/mlx_ovi/fusion.py"),
+        find_func(    parse_source(str(_PROJECT_ROOT / "mlx_ovi" / "fusion.py")),
                   "single_fusion_block_forward")
     )
 
@@ -314,7 +315,7 @@ def test_dtype_consistency():
 
     # Check single_fusion_cross_attention_ffn_forward for bf16 FFN
     ffn_source = ast.unparse(
-        find_func(parse_source("/workspace/ovi-mlx/mlx_ovi/fusion.py"),
+        find_func(    parse_source(str(_PROJECT_ROOT / "mlx_ovi" / "fusion.py")),
                   "single_fusion_cross_attention_ffn_forward")
     )
     assert "bfloat16" in ffn_source, (
@@ -324,7 +325,7 @@ def test_dtype_consistency():
 
     # Check single_fusion_block_forward for bf16 in self-attn
     block_source = ast.unparse(
-        find_func(parse_source("/workspace/ovi-mlx/mlx_ovi/fusion.py"),
+        find_func(    parse_source(str(_PROJECT_ROOT / "mlx_ovi" / "fusion.py")),
                   "single_fusion_block_forward")
     )
     assert "bfloat16" in block_source, (
@@ -334,7 +335,7 @@ def test_dtype_consistency():
 
     # Check single_fusion_cross_attention_forward for fp32 RoPE
     ca_source = ast.unparse(
-        find_func(parse_source("/workspace/ovi-mlx/mlx_ovi/fusion.py"),
+        find_func(    parse_source(str(_PROJECT_ROOT / "mlx_ovi" / "fusion.py")),
                   "single_fusion_cross_attention_forward")
     )
     assert "float32" in ca_source, (
@@ -357,7 +358,7 @@ def test_fusion_model_integration():
       - post_transformer_block_out with correct args
     """
     print("=== Test 6: FusionModel integration ===")
-    tree = parse_source("/workspace/ovi-mlx/mlx_ovi/fusion.py")
+    tree =     parse_source(str(_PROJECT_ROOT / "mlx_ovi" / "fusion.py"))
     fm = find_class(tree, "FusionModel")
     call_method = find_method(fm, "__call__")
     call_source = ast.unparse(call_method)
@@ -422,7 +423,7 @@ def test_fusion_model_init_edge_cases():
     - Injection only happens when both towers present
     """
     print("=== Test 7: FusionModel.__init__ edge cases ===")
-    tree = parse_source("/workspace/ovi-mlx/mlx_ovi/fusion.py")
+    tree =     parse_source(str(_PROJECT_ROOT / "mlx_ovi" / "fusion.py"))
     fm = find_class(tree, "FusionModel")
     init_source = ast.unparse(find_method(fm, "__init__"))
 
@@ -469,7 +470,7 @@ def test_pt_parity_reference():
     our MLX port covers the same function set (less dropped features).
     """
     print("=== Test 8: PT parity reference checks ===")
-    pt_path = "/workspace/ovi-mlx/ovi/modules/fusion.py"
+    pt_path = str(_PROJECT_ROOT / "ovi" / "modules" / "fusion.py")
     assert os.path.exists(pt_path), f"PT reference not found: {pt_path}"
     pt_tree = parse_source(pt_path)
 
@@ -488,7 +489,7 @@ def test_pt_parity_reference():
     print("  PT reference has all 3 fusion methods: OK")
 
     # Verify our MLX port covers the same function set
-    mlx_tree = parse_source("/workspace/ovi-mlx/mlx_ovi/fusion.py")
+    mlx_tree =     parse_source(str(_PROJECT_ROOT / "mlx_ovi" / "fusion.py"))
     mlx_funcs = set()
     for node in ast.walk(mlx_tree):
         if isinstance(node, ast.FunctionDef):

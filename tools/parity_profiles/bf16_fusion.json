@@ -1,0 +1,6 @@
+{
+  "max_abs_err": 5e-2,
+  "cosine_similarity": 0.999,
+  "psnr": 40.0,
+  "waveform_corr": 0.99
+}

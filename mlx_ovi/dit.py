@@ -248,7 +248,11 @@ class VideoPatchEmbed(nn.Module):
 
     def __call__(self, x: mx.array) -> mx.array:
         """x: [B, C_in, F, H, W] → [B, C, F_patches, H_patches, W_patches]."""
-        return self.conv(x)
+        # MLX conv3d is channel-last (NDHWC): [B,F,H,W,C]
+        x = mx.transpose(x, (0, 2, 3, 4, 1))   # [B,C,F,H,W] → [B,F,H,W,C]
+        x = self.conv(x)                          # [B,F',H',W',C_out]
+        x = mx.transpose(x, (0, 4, 1, 2, 3))   # [B,F',H',W',C_out] → [B,C_out,F',H',W']
+        return x
 
 
 class AudioPatchEmbed(nn.Module):
@@ -624,7 +628,8 @@ class WanModel(nn.Module):
             cos, sin = build_video_freqs()
         self.freqs = (mx.array(cos), mx.array(sin))
 
-    def forward(self, x, t, context, seq_len, y=None, first_frame_is_clean=False):
+    def forward(self, x, t, context, seq_len, y=None, first_frame_is_clean=False,
+                no_seq_mask=False):
         """Full tower forward: embed → all blocks → head + unpatchify.
 
         Mirrors PT ``WanModel.forward()`` (model.py L825-878), dropping
@@ -640,6 +645,9 @@ class WanModel(nn.Module):
             seq_len: max sequence length (with padding).
             y: optional list of conditional inputs (i2v — stubbed for now).
             first_frame_is_clean: i2v flag.
+            no_seq_mask: if True, set seq_lens=None in kwargs so self-attention
+                        runs without padding mask. Matches PT CPU fallback
+                        (torch.nn.SDPA with attn_mask=None when FlashAttn absent).
 
         Returns:
             List of per-sample output tensors (video or audio).
@@ -648,6 +656,8 @@ class WanModel(nn.Module):
             x=x, t=t, context=context, seq_len=seq_len,
             y=y, first_frame_is_clean=first_frame_is_clean,
         )
+        if no_seq_mask:
+            kwargs["seq_lens"] = None
         for block in self.blocks:
             x_emb = block(x_emb, **kwargs)
         return self.post_transformer_block_out(x_emb, kwargs["grid_sizes"], e)

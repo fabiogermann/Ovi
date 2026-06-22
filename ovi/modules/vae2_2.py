@@ -878,9 +878,14 @@ def _video_vae(pretrained_path=None, z_dim=16, dim=160, device="cpu", **kwargs):
         model = WanVAE_(**cfg)
 
     # load checkpoint
-    logging.info(f"loading {pretrained_path}")
-    model.load_state_dict(
-        torch.load(pretrained_path, map_location=device), assign=True)
+    if pretrained_path is not None:
+        logging.info(f"loading {pretrained_path}")
+        model.load_state_dict(
+            torch.load(pretrained_path, map_location=device), assign=True)
+    else:
+        logging.info("_video_vae: no pretrained_path, using random (meta) weights")
+        # Materialise meta tensors to CPU so the model is usable
+        model = model.to_empty(device=device)
 
     return model
 
@@ -1021,11 +1026,20 @@ class Wan2_2_VAE:
                 temperal_downsample=temperal_downsample,
             ).eval().requires_grad_(False).to(device))
 
+    def _autocast(self):
+        """Return an autocast context appropriate for the current device."""
+        device_type = self.device if isinstance(self.device, str) else str(self.device)
+        device_type = device_type.split(':')[0]  # e.g. "cuda:0" -> "cuda"
+        if device_type == "cuda" and torch.cuda.is_available():
+            return amp.autocast('cuda', dtype=self.dtype)
+        import contextlib
+        return contextlib.nullcontext()
+
     def encode(self, videos):
         try:
             if not isinstance(videos, list):
                 raise TypeError("videos should be a list")
-            with amp.autocast('cuda', dtype=self.dtype):
+            with self._autocast():
                 return [
                     self.model.encode(u.unsqueeze(0),
                                       self.scale).float().squeeze(0)
@@ -1039,7 +1053,7 @@ class Wan2_2_VAE:
         try:
             if not isinstance(zs, list):
                 raise TypeError("zs should be a list")
-            with amp.autocast('cuda', dtype=self.dtype):
+            with self._autocast():
                 return [
                     self.model.decode(u.unsqueeze(0),
                                       self.scale).float().clamp_(-1,
@@ -1054,7 +1068,7 @@ class Wan2_2_VAE:
         try:
             if not isinstance(zs, torch.Tensor):
                 raise TypeError("zs should be a torch.Tensor")
-            with amp.autocast('cuda', dtype=self.dtype):
+            with self._autocast():
                 return self.model.decode(zs, self.scale).float().clamp_(-1,
                                                                  1)
 
@@ -1066,7 +1080,7 @@ class Wan2_2_VAE:
         try:
             if not isinstance(video, torch.Tensor):
                 raise TypeError("video should be a torch.Tensor")
-            with amp.autocast('cuda', dtype=self.dtype):
+            with self._autocast():
                 
                 return self.model.encode(video, self.scale).float()
 

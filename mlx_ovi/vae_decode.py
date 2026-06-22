@@ -68,17 +68,41 @@ DATA_STD_80D = [
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def normalize(x: mx.array, dim: int = 1, eps: float = 1e-4) -> mx.array:
-    """Normalize given tensor to unit magnitude along `dim`.
+    """Normalize x to unit magnitude (EDM2 magnitude-preserving norm).
 
-    norm = sqrt(sum(x^2, dim)) * sqrt(numel / x.shape[dim]) + eps
-    returns x / norm
+    Matches ovi/modules/mmaudio/ext/autoencoder/edm2_utils.py:normalize().
+
+    PT signature: normalize(x, dim=None, eps=1e-4)
+      - dim=None → reduce over all non-batch dims (1, ..., ndim-1)
+      - dim=1    → reduce over dim 1 only (channel axis, per-position)
+      - dim=2    → reduce over dim 2 only (used in AttnBlock for QKV norm)
+
+    In ResnetBlock forward, PT calls normalize(x, dim=1): normalizes each
+    spatial position independently over the channel dimension. This gives
+    norm shape (B, 1, L) — one scale factor per (batch, position).
+
+    Formula:
+        norm = vector_norm(x, dim=reduce_dims)  [L2 norm, keepdim=True]
+        alpha = sqrt(norm.numel / x.numel)
+        denom = eps + alpha * norm
+        return x / denom
     """
-    # Vector norm along dim
-    norm = mx.sqrt(mx.sum(mx.square(x), axis=dim, keepdims=True))
-    # Scale norm by sqrt(N / D) where N = total elements, D = elements along dim
-    correction = mx.array(math.sqrt(x.size / x.shape[dim]), dtype=x.dtype)
-    norm = norm * correction + eps
-    return x / norm
+    # Determine reduction axes
+    reduce_axes = (dim,)  # normalize over the given single dimension
+
+    # Per-(batch, other_dims) L2 norm: sum of squares over reduce_axes
+    norm = mx.sqrt(mx.sum(mx.square(x.astype(mx.float32)), axis=reduce_axes, keepdims=True))
+
+    # alpha = sqrt(norm.numel / x.numel)
+    # norm has shape x.shape with reduce_axes collapsed to 1
+    # norm.numel = x.numel / prod(x.shape[d] for d in reduce_axes)
+    norm_numel = x.size // math.prod(x.shape[a] for a in reduce_axes)
+    x_numel = x.size
+    alpha = math.sqrt(norm_numel / x_numel)
+
+    # Denominator = eps + alpha * norm  (matches torch.add(eps, norm, alpha=alpha))
+    denom = eps + alpha * norm
+    return x / denom.astype(x.dtype)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -115,18 +139,26 @@ class MPConv1D(nn.Module):
         )
 
     def __call__(self, x: mx.array, gain: float = 1.0) -> mx.array:
-        """Forward with optional gain multiplier on weight."""
+        """Forward with optional gain multiplier on weight.
+
+        Input/output convention: (B, C, L) — PyTorch-style channel-first.
+        Internally transposes to/from MLX's (B, L, C) for mx.conv1d.
+        """
         w = self.conv.weight
         if gain != 1.0:
             w = w * mx.array(gain, dtype=w.dtype)
 
-        # Manual padding (same)
+        # Manual same-padding on the length axis.
+        # x is (B, C, L); pad axis 2 (L) before transposing.
         pad = self.padding
         if pad > 0:
             x = mx.pad(x, [(0, 0), (0, 0), (pad, pad)], mode="constant")
 
-        # Use functional conv1d so we can pass modified weight
-        return mx.conv1d(x, w, stride=1, padding=0, dilation=1, groups=1)
+        # MLX conv1d expects (B, L, C); transpose from (B, C, L).
+        x = mx.transpose(x, (0, 2, 1))  # (B, C, L+2pad) → (B, L+2pad, C)
+        out = mx.conv1d(x, w, stride=1, padding=0, dilation=1, groups=1)
+        # Transpose back to (B, C, L).
+        return mx.transpose(out, (0, 2, 1))
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -135,7 +167,7 @@ class MPConv1D(nn.Module):
 
 def mp_silu(x: mx.array) -> mx.array:
     """Magnitude-preserving SiLU: silu(x) / 0.596 (Equation 81)."""
-    return mx.nn.silu(x) / 0.596
+    return nn.silu(x) / 0.596
 
 
 def mp_sum(a: mx.array, b: mx.array, t: float = 0.5) -> mx.array:
@@ -186,11 +218,13 @@ class ResnetBlock1D(nn.Module):
             self.shortcut = None
 
     def __call__(self, x: mx.array) -> mx.array:
-        h = x
         if self.use_norm:
-            h = normalize(h, dim=1)
+            # PT: normalize(x, dim=1) replaces x; normalized x is used for
+            # BOTH the conv path and the mp_sum residual.
+            # dim=1 = normalize over the channel dimension only (per-position).
+            x = normalize(x, dim=1)
 
-        h = mp_silu(h)
+        h = mp_silu(x)
         h = self.conv1(h)
         h = mp_silu(h)
         h = self.conv2(h)
@@ -245,7 +279,7 @@ class AttnBlock1D(nn.Module):
         k_t = k.transpose(0, 1, 3, 2)
         v_t = v.transpose(0, 1, 3, 2)
 
-        h = mx.fast.scaled_dot_product_attention(q_t, k_t, v_t)
+        h = mx.fast.scaled_dot_product_attention(q_t, k_t, v_t, scale=1.0 / math.sqrt(q_t.shape[-1]))
         # h: [B, n, L, c_per_head]
 
         # Merge heads back: [B, L, n * c_per_head] = [B, L, C]

@@ -64,6 +64,8 @@ def sdpa_attention(
 
     # Build mask from k_lens / q_lens
     mask = _build_var_len_mask(q.shape[1], k.shape[1], k_lens, q_lens)
+    if mask is not None:
+        mask = mask.astype(q.dtype)
 
     # Transpose from PT layout [B, L, N, C] → MLX layout [B, N, L, C]
     q = mx.transpose(q, (0, 2, 1, 3))

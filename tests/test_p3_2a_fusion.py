@@ -25,7 +25,8 @@ import os
 import sys
 from pathlib import Path
 
-sys.path.insert(0, "/workspace/ovi-mlx")
+_PROJECT_ROOT = Path(__file__).parent.parent.resolve()
+sys.path.insert(0, str(_PROJECT_ROOT))
 
 # ── helper ────────────────────────────────────────────────────────────────────
 
@@ -58,7 +59,7 @@ def find_func(tree: ast.Module, func_name: str) -> ast.FunctionDef | None:
 def test_fusion_module_exists():
     """Verify fusion.py can be parsed and contains the expected API."""
     print("=== Test 1: Fusion module structure ===")
-    tree = parse_module_source("/workspace/ovi-mlx/mlx_ovi/fusion.py")
+    tree = parse_module_source(str(_PROJECT_ROOT / "mlx_ovi" / "fusion.py"))
 
     # Required module-level functions
     for fname in [
@@ -99,7 +100,7 @@ def test_injection_structure():
     to both video_model.blocks[i].cross_attn and audio_model.blocks[i].cross_attn.
     """
     print("=== Test 2: Fusion injection structure ===")
-    tree = parse_module_source("/workspace/ovi-mlx/mlx_ovi/fusion.py")
+    tree = parse_module_source(str(_PROJECT_ROOT / "mlx_ovi" / "fusion.py"))
 
     fm = find_class(tree, "FusionModel")
     method = find_method(fm, "inject_cross_attention_kv_projections")
@@ -160,7 +161,7 @@ def test_weight_key_convention():
     """
     print("=== Test 3: Weight key naming convention ===")
 
-    manifest_path = Path("/workspace/ovi-mlx/weights_manifest.json")
+    manifest_path = Path(_PROJECT_ROOT / "weights_manifest.json")
     assert manifest_path.exists(), f"Manifest not found: {manifest_path}"
 
     manifest = json.loads(manifest_path.read_text())
@@ -222,7 +223,7 @@ def test_no_code_division():
     baked in from the PT init_weights phase.
     """
     print("=== Test 4: ÷10 init policy (no code re-division) ===")
-    tree = parse_module_source("/workspace/ovi-mlx/mlx_ovi/fusion.py")
+    tree = parse_module_source(str(_PROJECT_ROOT / "mlx_ovi" / "fusion.py"))
     source = ast.unparse(tree)
 
     # Check for ÷10 patterns we should NOT see in code
@@ -289,7 +290,7 @@ def test_function_signatures():
       audio_e, audio_seq_lens, audio_grid_sizes, audio_freqs, audio_context, audio_context_lens
     """
     print("=== Test 5: Function signatures ===")
-    tree = parse_module_source("/workspace/ovi-mlx/mlx_ovi/fusion.py")
+    tree = parse_module_source(str(_PROJECT_ROOT / "mlx_ovi" / "fusion.py"))
 
     # single_fusion_cross_attention_forward
     f = find_func(tree, "single_fusion_cross_attention_forward")
@@ -362,7 +363,7 @@ def test_og_audio_capture():
     mismatch produces audio/video desync that still 'looks like a video.'
     """
     print("=== Test 6: og_audio capture ordering ===")
-    tree = parse_module_source("/workspace/ovi-mlx/mlx_ovi/fusion.py")
+    tree = parse_module_source(str(_PROJECT_ROOT / "mlx_ovi" / "fusion.py"))
     source = ast.unparse(tree)
 
     # Find single_fusion_block_forward
@@ -435,7 +436,7 @@ def test_fusion_rope():
     single_fusion_cross_attention_forward, matching PT L118-119.
     """
     print("=== Test 7: Fusion RoPE application ===")
-    tree = parse_module_source("/workspace/ovi-mlx/mlx_ovi/fusion.py")
+    tree = parse_module_source(str(_PROJECT_ROOT / "mlx_ovi" / "fusion.py"))
     f = find_func(tree, "single_fusion_cross_attention_forward")
     assert f is not None
     source = ast.unparse(f)

@@ -298,9 +298,11 @@ class FlowMatchEulerDiscreteScheduler:
         dt = sigma_next - sigma_current
 
         if _mlx_available and isinstance(sample, mx.array):
-            prev_sample = sample + dt * model_output
+            # Cast dt to float32 to avoid bfloat16 buffer-protocol errors
+            dt_f32 = mx.array(float(dt), dtype=mx.float32)
+            prev_sample = sample + dt_f32 * model_output
         else:
-            prev_sample = sample + dt * model_output
+            prev_sample = sample + float(dt) * model_output
 
         self._step_index += 1
 

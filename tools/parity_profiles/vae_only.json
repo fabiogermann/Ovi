@@ -1,3 +1,6 @@
 {
-  "psnr": 35.0
+  "max_abs_err": null,
+  "cosine_similarity": null,
+  "psnr": 35.0,
+  "waveform_corr": null
 }
